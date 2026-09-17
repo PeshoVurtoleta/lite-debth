@@ -4,6 +4,46 @@ All notable changes to `@zakkster/lite-depth` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.1.0] - 2026-09-17
+
+A new cold geometry builder. Purely additive: no hot-path layout changed, so
+`LANE_VERSION` stays `1` and the LANES.md frozen contract is untouched (a
+geometry is pre-node -- it never touches the per-node lane set, the sort key, or
+the Worker wire). This is a box/sphere-class builder in every respect.
+
+### Added
+
+- **`geometry.heightfield(z, cols, rows, opts?)`** -- a grid-surface primitive
+  for terrain, surface plots, relief maps, and any sampled `cols x rows` scalar
+  field. `z` is a length-`cols*rows` numeric source (Array or TypedArray) in
+  row-major order (`i = row*cols + col`), **copied** into the built mesh so a
+  later caller mutation cannot invalidate the geometry. Emits `cols*rows`
+  vertices and one quad per grid cell, then delegates to the shared
+  `buildGeometry(..., 'fill')` -- so it gets robust Newell face normals, flat
+  shading, per-face frustum/back-face culling, and ground shadows identical to
+  every other mesh. The grid lies in the XZ plane and height extrudes along
+  **+y** (matching `plane`), so a heightfield sits on the `y=0` ground plane.
+  `opts`: `width`/`depth` (default 1) set the centered XZ footprint; `yScale`
+  (default 1) and `yBase` (default 0) map each sample to world
+  `y = z[i]*yScale + yBase`; `holes` (default `true`) treats a non-finite height
+  (`NaN`/`+-Infinity`) as a missing vertex and skips any quad touching it,
+  leaving a hole -- the natural fit for a field sampled outside its domain.
+  Frames at **0 B/frame** like any cold mesh (byte-identical to a `custom` mesh
+  of the same face count).
+- **Fail-closed doors** on the builder, matching the v2.0.0 door discipline: a
+  non-integer or `< 2` `cols`/`rows`, or `cols*rows > z.length`, throws a
+  `lite-depth:`-tagged error naming the offending arg; with `holes:false`, a
+  non-finite height throws (naming the first offending index) rather than
+  silently dropping geometry.
+- `Depth.d.ts`: a `HeightfieldOptions` interface and the `heightfield` signature
+  on the `geometry` type.
+- `demo/heightfield.html`: a self-contained relief demo (synthetic scalar field
+  with a NaN hole region) proving the shape end to end.
+
+Provenance: raised cross-package from `@zakkster/lite-charts` (its v1.16.0 field
+raster / v1.17.0 contours want a relief mesh); the charts relief composition is
+the first consumer, but the primitive stands on its own.
+
 ## [2.0.0] - 2026-09-13
 
 Roadmap D7 "Freeze": the frozen binary contract. `LANE_VERSION = 1` is published

@@ -84,6 +84,20 @@ export interface MaterialOptions {
   fill?: boolean;
 }
 
+/** Options for `geometry.heightfield`. */
+export interface HeightfieldOptions {
+  /** X footprint. Default 1. */
+  width?: number;
+  /** Z footprint. Default 1. */
+  depth?: number;
+  /** Height multiplier. Default 1. */
+  yScale?: number;
+  /** Height offset applied after scale. Default 0. */
+  yBase?: number;
+  /** Non-finite height -> skipped quad (default true); false throws on the first non-finite index. */
+  holes?: boolean;
+}
+
 /** Perspective/orthographic camera with spherical-orbit parameters. Interaction lives outside core. */
 export interface Camera {
   /** World→view affine (3×4, row-major, 12 elements). Rebuilt by updateCamera. */
@@ -276,6 +290,7 @@ export const geometry: {
   sphere(radius?: number, segU?: number, segV?: number): Geometry;
   cylinder(radius?: number, height?: number, seg?: number): Geometry;
   cone(radius?: number, height?: number, seg?: number): Geometry;
+  heightfield(z: ArrayLike<number>, cols: number, rows: number, opts?: HeightfieldOptions): Geometry;
   polyline(points: ArrayLike<number>): Geometry;
 };
 

@@ -121,7 +121,7 @@ test('LANE_VERSION 1 / Table B: the real per-frame Worker message carries EXACTL
 test('LANE_VERSION is a distinct numeric axis from the semver `version` export', () => {
   assert.equal(LANE_VERSION, 1, 'LANE_VERSION must be 1 for this frozen contract');
   assert.equal(typeof LANE_VERSION, 'number');
-  assert.equal(version, '2.0.0');
+  assert.equal(version, '2.1.0');
   assert.equal(typeof version, 'string');
   // Different types on different axes: a LANE_VERSION bump is not implied by (and
   // must never be conflated with) a semver bump, and vice versa.

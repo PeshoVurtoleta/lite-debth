@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="scope">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>lite-depth - geometry.heightfield - grid-surface relief</title>
+    <style>
+        :root {
+            --bg: #05070a;
+            --bg: oklch(0.13 0.014 250);
+            --panel: #0a0f14;
+            --panel: oklch(0.18 0.018 250);
+            --line: #16202a;
+            --line: oklch(0.27 0.022 250);
+            --ink: #b8cbd4;
+            --ink: oklch(0.82 0.021 250);
+            --dim: #5f7480;
+            --dim: oklch(0.58 0.020 250);
+            --green: #5fe3a1;
+            --green: oklch(0.86 0.17 158);
+            --amber: #e8b45f;
+            --amber: oklch(0.82 0.14 78);
+            --grid: #0d141a;
+            --grid: oklch(0.20 0.018 250);
+            --radius: 0.375rem;
+            --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: repeating-linear-gradient(0deg, transparent 0 2rem, var(--grid) 2rem 2.0625rem),
+            repeating-linear-gradient(90deg, transparent 0 2rem, var(--grid) 2rem 2.0625rem),
+            var(--bg);
+            color: var(--ink);
+            font: 0.8125rem/1.55 var(--mono);
+            min-height: 100dvh;
+            padding: 1rem;
+        }
+
+        .shell { max-width: 72rem; margin: 0 auto; }
+
+        header {
+            display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap;
+            padding-bottom: 0.75rem; border-bottom: 1px solid var(--line);
+        }
+        h1 { font-size: 1rem; font-weight: 600; letter-spacing: -0.01em; }
+        h1 b { color: var(--green); }
+        .tag { color: var(--dim); }
+
+        .stage-wrap {
+            position: relative; margin-top: 0.75rem;
+            border: 1px solid var(--line); border-radius: var(--radius);
+            overflow: hidden; background: var(--panel);
+            aspect-ratio: 16 / 10; touch-action: none; cursor: grab;
+        }
+        .stage-wrap:active { cursor: grabbing; }
+        canvas { display: block; width: 100%; height: 100%; }
+
+        .controls {
+            display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;
+            margin-top: 0.75rem;
+        }
+        button {
+            font: inherit; color: var(--ink); background: var(--panel);
+            border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 0.35rem 0.7rem; cursor: pointer;
+        }
+        button[aria-pressed="true"] { border-color: var(--green); color: var(--green); }
+        @media (hover: hover) { button:hover { border-color: var(--dim); } }
+        .sep { flex: 1 1 auto; }
+
+        .hud {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+            gap: 0.5rem; margin-top: 0.75rem;
+        }
+        .cell {
+            border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 0.45rem 0.6rem; background: var(--panel);
+        }
+        .cell .k { color: var(--dim); font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.04em; }
+        .cell .v { color: var(--ink); font-variant-numeric: tabular-nums; }
+        .badge { color: var(--green); }
+        p.note { margin-top: 0.75rem; color: var(--dim); max-width: 60rem; }
+        code { color: var(--amber); }
+    </style>
+</head>
+<body>
+<div class="shell">
+    <header>
+        <h1>geometry.<b>heightfield</b></h1>
+        <span class="tag">a row-major scalar grid -> relief mesh, flat-shaded, on the y=0 ground plane</span>
+    </header>
+
+    <div class="stage-wrap" id="stage-wrap">
+        <canvas id="stage"></canvas>
+    </div>
+
+    <div class="controls">
+        <button id="btn-auto" aria-pressed="true">auto-orbit</button>
+        <button id="btn-shadow" aria-pressed="true">ground shadow</button>
+        <button id="btn-hole" aria-pressed="true">NaN hole</button>
+        <button id="btn-lo">yScale -</button>
+        <button id="btn-hi">yScale +</button>
+        <span class="sep"></span>
+        <span class="badge" id="badge">frame body: 0 B/frame | 0 major GC</span>
+    </div>
+
+    <div class="hud">
+        <div class="cell"><div class="k">fps</div><div class="v" id="h-fps">-</div></div>
+        <div class="cell"><div class="k">frame ms</div><div class="v" id="h-ms">-</div></div>
+        <div class="cell"><div class="k">verts</div><div class="v" id="h-v">-</div></div>
+        <div class="cell"><div class="k">faces drawn</div><div class="v" id="h-fd">-</div></div>
+        <div class="cell"><div class="k">shadow faces</div><div class="v" id="h-sf">-</div></div>
+        <div class="cell"><div class="k">yScale</div><div class="v" id="h-ys">-</div></div>
+    </div>
+
+    <p class="note">
+        One <code>geometry.heightfield(z, cols, rows, opts)</code> node: a synthetic
+        <code>96 x 96</code> scalar field extruded along +y, one material, flat-shaded from
+        Newell face normals, dropping a ground shadow for free (it sits on y=0 like
+        <code>plane</code>). The <b>NaN hole</b> region is a patch of the field set to
+        <code>NaN</code> -- every quad touching it is skipped, leaving a real hole (the
+        fit for a field sampled outside its domain). Ramp-<i>coloring</i> a relief is a
+        consumer concern (band K sub-meshes), not this primitive's job -- one mesh, one
+        material here. Add <code>#profile</code> to the URL for the dev forced-reflow gate.
+    </p>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "@zakkster/lite-depth": "../Depth.js",
+    "@zakkster/lite-arena": "https://esm.sh/@zakkster/lite-arena@1.9",
+    "@zakkster/lite-fastbit32": "https://esm.sh/@zakkster/lite-fastbit32@1.2",
+    "@zakkster/lite-aabb": "https://esm.sh/@zakkster/lite-aabb@2",
+    "@zakkster/lite-layout-profiler": "https://esm.sh/@zakkster/lite-layout-profiler@1"
+  }
+}
+</script>
+
+<script type="module">
+    import { createStage, geometry, material, updateCamera, version, LANE_VERSION } from '@zakkster/lite-depth';
+
+    /* ---- field parameters ---- */
+    const COLS = 96, ROWS = 96, WORLD = 40;   // grid resolution + XZ footprint
+    const N = COLS * ROWS;
+
+    /* ---- cached DOM refs (every lookup at init; none in a handler or loop) ---- */
+    const $wrap = document.getElementById('stage-wrap');
+    const $stage = document.getElementById('stage');
+    const $badge = document.getElementById('badge');
+    const $fps = document.getElementById('h-fps'), $ms = document.getElementById('h-ms');
+    const $v = document.getElementById('h-v'), $fd = document.getElementById('h-fd');
+    const $sf = document.getElementById('h-sf'), $ys = document.getElementById('h-ys');
+    const $btnAuto = document.getElementById('btn-auto');
+    const $btnShadow = document.getElementById('btn-shadow');
+    const $btnHole = document.getElementById('btn-hole');
+    const $btnLo = document.getElementById('btn-lo'), $btnHi = document.getElementById('btn-hi');
+
+    /* ---- throttled textContent write (touches the DOM only on change) ---- */
+    const hud = ($el, val) => { if ($el._v !== val) { $el._v = val; $el.textContent = val; } };
+    const f2 = (x) => (Math.round(x * 100) / 100).toFixed(2);
+    const fmtN = (n) => n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : '' + n;
+
+    /* ---- the synthetic scalar field (COLD: sampled once per rebuild, never per frame).
+       Row-major z[row*cols+col]; a non-finite sample is a missing vertex (a hole). ---- */
+    const src = new Float32Array(N);
+    function sampleField(withHole) {
+        for (let row = 0; row < ROWS; row++) {
+            for (let col = 0; col < COLS; col++) {
+                const i = row * COLS + col;
+                const u = col / (COLS - 1) - 0.5, w = row / (ROWS - 1) - 0.5;
+                const gx = u * 8, gz = w * 8;
+                // smooth multi-octave relief in ~[-1, 1]
+                let h = Math.sin(gx * 0.9) * Math.cos(gz * 0.8)
+                    + 0.5 * Math.sin(gx * 0.4 + gz * 0.6)
+                    + 0.4 * Math.cos(gz * 0.35 - gx * 0.25);
+                h *= 0.55;
+                // punch a circular NaN hole off-center: field "undefined" there
+                if (withHole) {
+                    const dx = u + 0.18, dz = w - 0.12;
+                    if (dx * dx + dz * dz < 0.018) h = NaN;
+                }
+                src[i] = h;
+            }
+        }
+        return src;
+    }
+
+    /* ---- stage sized from the actual built mesh so it can never undersize (a
+       heightfield node + its shadow caster + a ground plane). ---- */
+    let yScale = 6;
+    let holeOn = true;
+    const probe = geometry.heightfield(sampleField(holeOn), COLS, ROWS, { width: WORLD, depth: WORLD, yScale });
+    const stage = createStage($stage.getContext('2d'), {
+        width: 960, height: 600, dpr: 1,
+        maxNodes: 8,
+        maxVerts: (probe.V + 16) * 2,
+        maxDrawFaces: (probe.F + 16) * 2 + 8,
+        maxClipVerts: 24000,
+        camera: { radius: 46, theta: 0.9, phi: 0.92, near: 0.6, far: 260, fov: 0.85, targetY: 0 }
+    });
+    const cam = stage.camera;
+
+    /* ---- materials + the static ground + shadow setup ---- */
+    const reliefMat = stage.material(material({ r: 90, g: 170, b: 150, ambient: 0.30, steps: 48 }));
+    const groundMat = stage.material(material({ r: 14, g: 20, b: 30, ambient: 0.65, steps: 24 }));
+    const shadowMat = stage.material(material({ r: 6, g: 9, b: 14, ambient: 1 }));
+    stage.setShadowMaterial(shadowMat);
+    stage.light[0] = -0.4; stage.light[1] = -0.85; stage.light[2] = -0.35;
+
+    const gGround = stage.geometry(geometry.plane(WORLD * 1.4, WORLD * 1.4));
+    stage.addNode(gGround, groundMat, { x: 0, y: -0.01, z: 0, layer: 0 });
+
+    /* ---- the one relief node; rebuilt COLD on a control change (like every builder) ---- */
+    let reliefGeo = -1, reliefNode = -1;
+    let shadowOn = true;
+    function rebuild() {
+        if (reliefNode >= 0) stage.remove(reliefNode);
+        // a fresh cold geometry; the previous registration is dropped with the node
+        reliefGeo = stage.geometry(geometry.heightfield(sampleField(holeOn), COLS, ROWS, { width: WORLD, depth: WORLD, yScale }));
+        reliefNode = stage.addNode(reliefGeo, reliefMat, { x: 0, y: 0, z: 0, layer: 1 });
+        stage.setCastShadow(reliefNode, shadowOn);
+        hud($ys, f2(yScale));
+    }
+    rebuild();
+
+    /* ---- controls (cold path; each rebuilds or flips a flag, never per frame) ---- */
+    let auto = true;
+    $btnAuto.addEventListener('click', () => { auto = !auto; $btnAuto.setAttribute('aria-pressed', auto); });
+    $btnShadow.addEventListener('click', () => {
+        shadowOn = !shadowOn; $btnShadow.setAttribute('aria-pressed', shadowOn);
+        stage.setCastShadow(reliefNode, shadowOn);
+    });
+    $btnHole.addEventListener('click', () => { holeOn = !holeOn; $btnHole.setAttribute('aria-pressed', holeOn); rebuild(); });
+    $btnLo.addEventListener('click', () => { yScale = Math.max(1, yScale - 1); rebuild(); });
+    $btnHi.addEventListener('click', () => { yScale = Math.min(16, yScale + 1); rebuild(); });
+
+    /* ---- pointer orbit: movementX/Y only, no per-move layout read (no forced reflow) ---- */
+    let dragging = false;
+    $wrap.addEventListener('pointerdown', (e) => { dragging = true; $wrap.setPointerCapture(e.pointerId); });
+    $wrap.addEventListener('pointerup', (e) => { dragging = false; $wrap.releasePointerCapture(e.pointerId); });
+    $wrap.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        cam.theta -= e.movementX * 0.006;
+        cam.phi = Math.max(0.15, Math.min(1.5, cam.phi - e.movementY * 0.005));
+        updateCamera(cam);
+    });
+    $wrap.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        cam.radius = Math.max(20, Math.min(140, cam.radius + Math.sign(e.deltaY) * 3));
+        updateCamera(cam);
+    }, { passive: false });
+
+    /* ---- sizing: one ResizeObserver caches ints; fit() reads the flag, never the DOM per frame ---- */
+    let cssW = 1, cssH = 1, fitDirty = true;
+    const ro = new ResizeObserver((entries) => {
+        const cr = entries[0].contentRect;
+        cssW = Math.max(1, Math.round(cr.width));
+        cssH = Math.max(1, Math.round(cr.height));
+        fitDirty = true;
+    });
+    ro.observe($wrap);
+    function fit() {
+        if (!fitDirty) return;
+        fitDirty = false;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cw = (cssW * dpr) | 0, ch = (cssH * dpr) | 0;
+        if ($stage.width !== cw || $stage.height !== ch) { $stage.width = cw; $stage.height = ch; stage.resize(cssW, cssH, dpr); }
+    }
+
+    /* ---- frame loop: 0 B/frame (no literals, closures, or allocations in the body) ---- */
+    let last = performance.now(), frame = 0, fps = 60;
+    function loop(now) {
+        const dt = now - last; last = now;
+        frame++;
+        fit();
+        if (auto) { cam.theta += dt * 0.00015; updateCamera(cam); }
+        const s = stage.frame(dt);
+        if ((frame & 7) === 0) {
+            fps += (1000 / dt - fps) * 0.15;
+            hud($fps, Math.round(fps));
+            hud($ms, f2(dt));
+            hud($v, fmtN(probe.V));
+            hud($fd, fmtN(s.facesDrawn));
+            hud($sf, fmtN(s.shadowFacesDrawn));
+        }
+        requestAnimationFrame(loop);
+    }
+
+    hud($badge, 'frame body: 0 B/frame | 0 major GC');
+    document.title = 'lite-depth v' + version + ' (LANE_VERSION ' + LANE_VERSION + ') - heightfield relief';
+    requestAnimationFrame(loop);
+
+    /* ---- #profile: dev-only forced-reflow gate (dormant unless the hash asks).
+       Imports @zakkster/lite-layout-profiler ONLY at '#profile'. Never in files[]. ---- */
+    if (location.hash === '#profile') {
+        import('@zakkster/lite-layout-profiler').then((m) => { window.__layout = m.createLayoutProfiler({ warnToConsole: true }); }).catch(() => {});
+        window.addEventListener('unload', () => { if (window.__layout) window.__layout.destroy(); });
+    }
+</script>
+</body>
+</html>

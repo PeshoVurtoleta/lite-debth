@@ -1,5 +1,5 @@
 /**
- * @zakkster/lite-depth -- Zero-GC Canvas2D software-projected 3D (v2.0.0 "Freeze")
+ * @zakkster/lite-depth -- Zero-GC Canvas2D software-projected 3D (v2.1.0, contract frozen at v2.0.0 "Freeze")
  *
  * Zdog's niche — flat-shaded, painter-sorted, stroke-friendly pseudo-3D on a 2D
  * canvas — but arena-backed and allocation-free on the frame loop. Zdog allocates
@@ -255,6 +255,43 @@ export const geometry = {
     const apex = v.length / 3; v.push(0, y, 0);
     const base = v.length / 3; v.push(0, -y, 0);
     for (let i = 0; i < seg; i++) { const a = i, b = (i + 1) % seg; f.push([apex, a, b]); f.push([base, b, a]); }
+    return buildGeometry(v, f, 'fill');
+  },
+
+  // Grid-surface / relief. z is a row-major (cols x rows) height source; the
+  // surface lies in +x/-z with y = height, matching plane's +y winding. All COLD.
+  // A non-finite height drops the (up to four) quads that touch it (holes:true),
+  // leaving y=yBase at that vertex so the bounding radius stays sane. holes:false
+  // fails closed on the first non-finite index.
+  heightfield(z, cols, rows, opts = {}) {
+    if (!(Number.isInteger(cols) && cols >= 2)) throw new Error('lite-depth: heightfield cols=' + cols + ' must be an integer >= 2');
+    if (!(Number.isInteger(rows) && rows >= 2)) throw new Error('lite-depth: heightfield rows=' + rows + ' must be an integer >= 2');
+    if (!(z && typeof z.length === 'number' && cols * rows <= z.length)) throw new Error('lite-depth: heightfield cols*rows=' + (cols * rows) + ' exceeds z.length=' + (z ? z.length : z));
+    const width = opts.width != null ? opts.width : 1;
+    const depth = opts.depth != null ? opts.depth : 1;
+    const yScale = opts.yScale != null ? opts.yScale : 1;
+    const yBase = opts.yBase != null ? opts.yBase : 0;
+    const holes = opts.holes != null ? opts.holes : true;
+    const stepX = width / (cols - 1), stepZ = depth / (rows - 1);
+    const v = new Array(3 * cols * rows), fin = new Array(cols * rows);
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < cols; col++) {
+        const i = row * cols + col, h = z[i], ok = Number.isFinite(h);
+        if (!ok && !holes) throw new Error('lite-depth: heightfield non-finite height at index ' + i + ' with holes:false');
+        fin[i] = ok;
+        const o = i * 3;
+        v[o] = -width / 2 + col * stepX;
+        v[o + 1] = ok ? h * yScale + yBase : yBase;
+        v[o + 2] = depth / 2 - row * stepZ;
+      }
+    }
+    const f = [];
+    for (let row = 0; row < rows - 1; row++) {
+      for (let col = 0; col < cols - 1; col++) {
+        const a = row * cols + col;
+        if (fin[a] && fin[a + 1] && fin[a + cols + 1] && fin[a + cols]) f.push([a, a + 1, a + cols + 1, a + cols]);
+      }
+    }
     return buildGeometry(v, f, 'fill');
   },
 
@@ -2178,4 +2215,4 @@ export function createStage(ctx, opts) {
   return stage;
 }
 
-export const version = '2.0.0';
+export const version = '2.1.0';

@@ -337,6 +337,21 @@ Breaking vs additive: **D0-D6 are additive** (D1, D2 and D3 change rendered
 output where it was wrong, documented in CHANGELOG under Fixed, not Breaking).
 **D7 is breaking.**
 
+### Post-freeze additive work (after the D7 v2.0.0 capstone)
+
+The D7 freeze is a floor, not a ceiling: it locks the per-node lane layout, the
+sort key, and the Worker wire, but PRE-NODE cold builders (the box/sphere class)
+sit entirely outside that frozen surface and remain open for additive growth. No
+such builder can bump `LANE_VERSION` or touch LANES.md by construction.
+
+- **v2.1.0 -- `geometry.heightfield` (grid-surface relief).** Cross-package
+  origin: raised from `@zakkster/lite-charts` (its v1.16.0 field raster /
+  v1.17.0 contours want a relief mesh to extrude a scalar grid). A row-major
+  scalar field -> quad mesh with NaN holes, flat-shaded and ground-shadowed like
+  any mesh, 0 B/frame. Additive, no LANE bump. The charts relief composition is
+  the first consumer; the primitive stands on its own. This ran as a
+  cross-package interrupt **ahead of D8 "Sprites"** (D8 stays queued next).
+
 ---
 
 ## 6. The briefs

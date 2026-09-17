@@ -1,4 +1,4 @@
-# @zakkster/lite-depth v2.0.0
+# @zakkster/lite-depth v2.1.0
 
 Zero-GC Canvas2D software-projected 3D. Zdog's niche (flat-shaded, painter-sorted
 pseudo-3D on a 2D canvas), arena-backed and allocation-free per frame. Single-file
@@ -77,6 +77,13 @@ opts: { width, height, dpr, maxNodes, maxVerts, maxDrawFaces, maxClipVerts,
     geometry.cylinder(r=0.5, h=1, seg=16)
     geometry.cone(r=0.5, h=1, seg=16)
     geometry.polyline(points)              // flat xyz array; kind='stroke', F=0
+    geometry.heightfield(z, cols, rows, opts)  // row-major scalar grid -> relief mesh
+      // z: length cols*rows numeric source (i=row*cols+col), COPIED in; cols,rows int >=2.
+      // opts: width=1, depth=1 (XZ footprint, centered like plane); yScale=1, yBase=0
+      //   (world y = z[i]*yScale + yBase); holes=true -> non-finite height (NaN/+-Inf)
+      //   drops any quad touching it (a hole); holes=false throws on non-finite.
+      // Lies in XZ, extrudes +y like plane: sits on y=0, takes ground shadows for free.
+      // Fail-closed: bad cols/rows/length throws a lite-depth: error naming the arg.
     geometry.custom(verts, faces)          // verts flat xyz; faces = index loops
 Geometry fields: V, F, verts(Float32), faceVertOffset(Uint32,len F+1),
 faceVerts(Uint32), faceNormal(Float32), radius, kind ('fill'|'stroke').

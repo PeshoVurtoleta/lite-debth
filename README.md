@@ -36,7 +36,7 @@ The render loop (transform → project → cull → radix sort → paint) produc
 - **Pure Canvas2D painter engine.** No WebGL, no depth buffer, no renderer abstraction. Faces are depth-sorted by centroid and painted back-to-front, batched into style-runs so identical consecutive fills collapse to one `fill()`.
 - **Arena-backed nodes.** Built on [`@zakkster/lite-arena`](https://www.npmjs.com/package/@zakkster/lite-arena): generational handles (a stale handle after `remove` invalidates instead of aliasing a recycled slot), SoA sparse-set storage, swap-and-pop compaction that keeps the transform pass dense and cache-warm.
 - **One packed sort key, three jobs.** `key = (layer << 26) | quantize26(viewZ + depthBias)`. A per-node `depthBias` is the manual escape hatch for popping on interpenetrating meshes; a `layer` lane forces ordering outright (HUD props always over scenery). Same radix passes, zero extra cost.
-- **Six primitives + custom meshes.** Box, plane, sphere, cylinder, cone, polyline, and `custom(verts, faces)` — quads and n-gons are first-class (a box is 6 quad faces, not 12 tris). Face normals precomputed with Newell's method.
+- **Seven primitives + custom meshes.** Box, plane, sphere, cylinder, cone, polyline, `heightfield` (grid-surface relief), and `custom(verts, faces)` — quads and n-gons are first-class (a box is 6 quad faces, not 12 tris). Face normals precomputed with Newell's method.
 - **Flat shading without string churn.** Each material pre-bakes a K-step hex ramp at creation (K capped at 256 — the shade lane is a `Uint8Array`, so a longer ramp throws rather than wrapping). Shading is lit from the node's **world** matrix (the same transform the face is drawn from, so a child of a rotated/scaled parent is lit correctly), computed once per node during collect and baked into a per-draw shade lane; the paint loop is a single `material.lut[shade]` read — no per-face normal math, no `rgb(...)` built in the loop.
 - **Hybrid precision.** `Float32Array` for static geometry stores (read-only at project time, memory-dense); `Float64Array` for frame arenas and math registers, so screen coordinates never silently up-cast before `moveTo`/`lineTo`.
 - **Real runtime dependencies.** [`lite-arena`](https://www.npmjs.com/package/@zakkster/lite-arena) · [`lite-fastbit32`](https://www.npmjs.com/package/@zakkster/lite-fastbit32) (flag namespace) · [`lite-aabb`](https://www.npmjs.com/package/@zakkster/lite-aabb) (per-face viewport cull). Optional cold-path peers: `lite-signal` (DI bindings), `lite-raf`, `lite-clock`, `lite-sprite-cache`.
@@ -110,10 +110,41 @@ the **total projected-vertex budget across all visible instances per frame**
 
 `geometry.box(w?, h?, d?)`, `.plane(w?, d?)`, `.sphere(radius?, segU?, segV?)`,
 `.cylinder(radius?, height?, seg?)`, `.cone(radius?, height?, seg?)`,
-`.polyline(points)`, `.custom(verts, faces)`. Each returns a shared `Geometry`;
+`.polyline(points)`, `.heightfield(z, cols, rows, opts?)`,
+`.custom(verts, faces)`. Each returns a shared `Geometry`;
 register once with `stage.geometry(g)` and instance it across many nodes.
 `custom` takes flat `verts` (xyz interleaved) and a `faces` array of
 convex index loops (quads and n-gons welcome).
+
+#### Height fields / relief
+
+`geometry.heightfield(z, cols, rows, opts?)` builds a grid surface from a
+row-major scalar field — terrain, surface plots, relief maps, any sampled
+`cols x rows` grid. `z` is a length-`cols*rows` numeric source (Array or
+TypedArray, index `= row*cols + col`); it is **copied** into the mesh, so a
+later caller mutation cannot invalidate the geometry. `cols`/`rows` are integers
+`>= 2`; a bad dimension or `cols*rows > z.length` throws a `lite-depth:`-tagged
+error naming the arg (fail-closed, like every v2.0.0 door).
+
+The grid lies in the XZ plane and height extrudes along **+y**, exactly like
+`plane` — so a heightfield sits on the `y=0` ground plane and existing ground
+shadows (`setShadowMaterial` + `setCastShadow`) project under it for free, and it
+flat-shades from Newell face normals like any other mesh.
+
+`opts` (all optional): `width` (default 1) and `depth` (default 1) set the X/Z
+footprint (vertices spread evenly, centered on the origin, same scale as
+`plane`); `yScale` (default 1) and `yBase` (default 0) map each sample to world
+`y = z[i]*yScale + yBase`; `holes` (default `true`) treats a **non-finite**
+height (`NaN`/`+-Infinity`) as a missing vertex and skips any quad touching it,
+leaving a hole (the natural fit for a field sampled outside its domain). With
+`holes:false`, a non-finite height throws instead.
+
+```js
+// a 64x64 relief from a scalar field, cells outside the domain left as holes
+const field = sampleField(64, 64);        // Float32Array, NaN where undefined
+const relief = stage.geometry(geometry.heightfield(field, 64, 64, { yScale: 4 }));
+stage.addNode(relief, mat, { x: 0, y: 0, z: 0 });
+```
 
 ### Materials
 
