@@ -1,5 +1,10 @@
 /**
- * D7 "Freeze" -- v2.0.0 conformance lock for LANE_VERSION = 1.
+ * D7 "Freeze" / D8 "Sprites" -- v3.0.0 conformance lock for LANE_VERSION = 2.
+ *
+ * Migrated from the v2.0.0 / LANE_VERSION=1 snapshot: D8 added the per-node
+ * `spriteW`/`spriteH` lanes (Table A, 29 -> 31 lanes) and consumed the reserved
+ * `BILLBOARD` flag bit (ordinal unchanged); the Worker transfer set (Table B)
+ * stays exactly 23 keys -- sprite lanes are main-thread-only, like `matEff`.
  *
  * This file does not exercise BEHAVIOR so much as PIN A SHAPE: the exact set of
  * per-node lanes + their TypedArray types (Table A), the exact Worker transfer
@@ -43,7 +48,8 @@ function makeCtx() {
 const DOWN_Z = { theta: 0, phi: Math.PI / 2, radius: 12, near: 0.5, far: 200 };
 
 // ============================================================================
-// Table A: the 29-lane per-node set -- names AND TypedArray types, EXACTLY.
+// Table A: the 31-lane per-node set -- names AND TypedArray types, EXACTLY.
+// (v2: +spriteW, +spriteH, appended after `bias`, the D8 arena declaration order.)
 // ============================================================================
 
 const EXPECTED_LANES = [
@@ -55,14 +61,15 @@ const EXPECTED_LANES = [
   ['m8', Float64Array], ['m9', Float64Array], ['m10', Float64Array], ['m11', Float64Array],
   ['parent', Int32Array], ['geom', Int32Array], ['mat', Int32Array], ['matEff', Int32Array],
   ['flags', Uint32Array], ['layer', Uint8Array], ['bias', Float64Array],
+  ['spriteW', Float32Array], ['spriteH', Float32Array],
 ];
 
-test('LANE_VERSION 1 / Table A: stage.nodes.data has EXACTLY the 29 documented lanes, each the documented TypedArray', () => {
+test('LANE_VERSION 2 / Table A: stage.nodes.data has EXACTLY the 31 documented lanes, each the documented TypedArray', () => {
   const s = createStage(makeCtx(), { maxNodes: 4, camera: DOWN_Z });
   const D = s.nodes.data;
   const actualNames = Object.keys(D);
 
-  assert.equal(actualNames.length, 29, 'exactly 29 lanes -- a lane was added or removed');
+  assert.equal(actualNames.length, 31, 'exactly 31 lanes -- a lane was added or removed');
   const expectedNames = EXPECTED_LANES.map((e) => e[0]);
   assert.deepEqual(actualNames, expectedNames, 'lane NAME SET (and order, informative) must match Table A exactly');
   assert.deepEqual(new Set(actualNames), new Set(expectedNames), 'lane name SET (order-independent) must match Table A exactly');
@@ -93,7 +100,7 @@ function makeCapturingWorker() {
   };
 }
 
-test('LANE_VERSION 1 / Table B: the real per-frame Worker message carries EXACTLY the 23 documented lane keys, matEff and mat ABSENT', () => {
+test('LANE_VERSION 2 / Table B: the real per-frame Worker message carries EXACTLY the 23 documented lane keys (UNCHANGED by D8), matEff/spriteW/spriteH ABSENT', () => {
   const s = createStage(makeCtx(), { maxNodes: 4, camera: DOWN_Z });
   const gid = s.geometry(geometry.box(1, 1, 1));
   const mid = s.material(material({}));
@@ -106,12 +113,14 @@ test('LANE_VERSION 1 / Table B: the real per-frame Worker message carries EXACTL
   assert.ok(sent && sent.lanes, 'precondition: a per-frame lane message was actually sent');
   const keys = Object.keys(sent.lanes);
 
-  assert.equal(keys.length, 23, 'the transfer set must be exactly 23 keys');
+  assert.equal(keys.length, 23, 'the transfer set must STAY exactly 23 keys -- D8 added no wire member');
   assert.deepEqual(new Set(keys), new Set(EXPECTED_SEND_KEYS), 'transfer set membership must match Table B exactly');
   assert.ok(!keys.includes('matEff'), 'matEff must be ABSENT from the transfer set (persistent override lane, never round-tripped)');
   assert.ok(!keys.includes('mat'), 'mat (the node\'s own material) must also be absent from the transfer set');
   assert.ok(!keys.includes('parent') && !keys.includes('geom') && !keys.includes('layer') && !keys.includes('bias'),
     'main-thread-only lanes (parent/geom/layer/bias) must never appear on the wire');
+  assert.ok(!keys.includes('spriteW') && !keys.includes('spriteH'),
+    'spriteW/spriteH (D8) must be ABSENT from the transfer set -- consumed main-thread-only in emitSprite, exactly like matEff');
 });
 
 // ============================================================================
@@ -119,9 +128,9 @@ test('LANE_VERSION 1 / Table B: the real per-frame Worker message carries EXACTL
 // ============================================================================
 
 test('LANE_VERSION is a distinct numeric axis from the semver `version` export', () => {
-  assert.equal(LANE_VERSION, 1, 'LANE_VERSION must be 1 for this frozen contract');
+  assert.equal(LANE_VERSION, 2, 'LANE_VERSION must be 2 for this frozen contract (D8 "Sprites" re-cut)');
   assert.equal(typeof LANE_VERSION, 'number');
-  assert.equal(version, '2.1.0');
+  assert.equal(version, '3.0.0');
   assert.equal(typeof version, 'string');
   // Different types on different axes: a LANE_VERSION bump is not implied by (and
   // must never be conflated with) a semver bump, and vice versa.
@@ -146,7 +155,7 @@ test('FLAGS: exactly 8 bits, unique + contiguous 0..7, BILLBOARD is ordinal 4', 
   assert.equal(seen.size, 8, 'all 8 bit ordinals must be unique');
   const sorted = Array.from(seen).sort((a, b) => a - b);
   assert.deepEqual(sorted, [0, 1, 2, 3, 4, 5, 6, 7], 'the 8 ordinals must be exactly 0..7, contiguous, no gap');
-  assert.equal(FLAGS.get('BILLBOARD'), 4, 'BILLBOARD ordinal must not move (reserved: D8 Sprites)');
+  assert.equal(FLAGS.get('BILLBOARD'), 4, 'BILLBOARD ordinal must not move -- consumed by the D8 sprite pass at LANE_VERSION=2, ordinal UNCHANGED from its reserved era');
 });
 
 // ============================================================================

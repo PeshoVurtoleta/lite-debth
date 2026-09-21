@@ -168,6 +168,16 @@ export interface NodeInit {
   layer?: number;
   /** Parent node handle (omit for root). */
   parent?: NodeHandle;
+  /** D8 "Sprites": mark the node a billboard -- its geometry faces are NOT drawn;
+   *  it emits ONE flat camera-facing screen-aligned quad instead (see setSpriteSize).
+   *  `geomId` is still required by addNode's signature but unused for a billboard. */
+  billboard?: boolean;
+  /** D8: sprite full width in SCREEN PIXELS (finite, > 0). Defaults to 16.
+   *  Screen-space -- does not scale with depth. */
+  spriteW?: number;
+  /** D8: sprite full height in SCREEN PIXELS (finite, > 0). Defaults to 16.
+   *  Screen-space -- does not scale with depth. */
+  spriteH?: number;
 }
 
 export interface StageOptions {
@@ -224,6 +234,13 @@ export interface Stage {
   setLayer(h: NodeHandle, layer: number): void;
   setDepthBias(h: NodeHandle, bias: number): void;
   setVisible(h: NodeHandle, visible: boolean): void;
+  /**
+   * D8 "Sprites": set a billboard's flat camera-facing quad size in SCREEN PIXELS
+   * (full width `w`, full height `h`). Screen-space -- the quad holds a constant
+   * pixel size at any depth. Cold, fail-closed: throws (`lite-depth:` colon-form,
+   * naming the arg) on a dead/recycled handle or a non-finite / <= 0 `w` or `h`.
+   */
+  setSpriteSize(h: NodeHandle, w: number, height: number): void;
   remove(h: NodeHandle): void;
   resize(w: number, h: number, dpr?: number): void;
 

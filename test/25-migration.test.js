@@ -1,14 +1,19 @@
 /**
- * D7 "Freeze" -- v2.0.0 BREAKING-change boundary/migration suite.
+ * D7 "Freeze" / D8 "Sprites" -- v2.0.0 -> v3.0.0 BREAKING-change boundary/
+ * migration suite.
  *
- * Locks the two documented BREAKING changes against regression:
+ * Locks the two D7-documented BREAKING changes against regression:
  *   1. layer out-of-range now THROWS at BOTH doors (addNode({layer}) and
  *      setLayer) instead of silently `& 63`-wrapping (was 1.9.0 behavior).
  *   2. createStage asserts the lite-aabb FORMAT_VERSION contract BEFORE any
- *      allocation, naming both LANE_VERSION and the observed FORMAT_VERSION.
+ *      allocation, naming both LANE_VERSION and the observed FORMAT_VERSION
+ *      (the message now interpolates LANE_VERSION=2, the D8 re-cut).
  *
  * Plus a consistency check (setLayer/setShadowMaterial share the same
- * Number.isInteger fail-closed idiom) and a stats-shape lock (17 fields).
+ * Number.isInteger fail-closed idiom), a stats-shape lock (18 fields, D8 adds
+ * spritesDrawn), and the explicit D8 LANE_VERSION 1 -> 2 migration delta: the
+ * two new spriteW/spriteH lanes, the DRAW_SPRITE sentinel, and the BILLBOARD
+ * flag bit flipping from reserved-but-inert to consumed.
  *
  * @license MIT
  */
@@ -17,7 +22,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import {
-  createStage, geometry, material, FORMAT_VERSION, LANE_VERSION,
+  createStage, geometry, material, FORMAT_VERSION, LANE_VERSION, version, FLAGS,
 } from '../Depth.js';
 
 const DT = 1 / 60;
@@ -185,7 +190,7 @@ test('BREAKING: createStage throws BEFORE any allocation when @zakkster/lite-aab
       () => mod.createStage(makeCtx(), {}),
       (err) => {
         assert.ok(err instanceof Error, 'must throw a real Error');
-        assert.match(err.message, /LANE_VERSION=1/, 'message must name LANE_VERSION');
+        assert.match(err.message, /LANE_VERSION=2/, 'message must name LANE_VERSION (2, the D8 re-cut)');
         assert.match(err.message, /FORMAT_VERSION=1/, 'message must name the EXPECTED FORMAT_VERSION (1)');
         assert.match(err.message, /observed FORMAT_VERSION=2/, 'message must name the OBSERVED (mismatched) FORMAT_VERSION');
         return true;
@@ -203,7 +208,7 @@ test('BREAKING: the version-assert throws for EVERY mismatched FORMAT_VERSION va
     const restore = installAabbShim(bad);
     try {
       const mod = await import('../Depth.js?depth-test-mismatch-25b-' + String(bad));
-      assert.throws(() => mod.createStage(makeCtx(), {}), /LANE_VERSION=1/, 'FORMAT_VERSION=' + bad + ' must throw');
+      assert.throws(() => mod.createStage(makeCtx(), {}), /LANE_VERSION=2/, 'FORMAT_VERSION=' + bad + ' must throw');
     } finally {
       restore();
     }
@@ -219,8 +224,45 @@ test('BREAKING: the version-assert throws for EVERY mismatched FORMAT_VERSION va
 
 test('sanity: the REAL (unshimmed) @zakkster/lite-aabb currently satisfies FORMAT_VERSION === 1, so createStage never throws in production today', () => {
   assert.equal(FORMAT_VERSION, 1, 'the real peer must report FORMAT_VERSION 1 -- if this ever fails, the shimmed tests above are the ones that should start catching it');
-  assert.equal(LANE_VERSION, 1);
+  assert.equal(LANE_VERSION, 2, 'D8 "Sprites" re-cut LANE_VERSION to 2');
   assert.doesNotThrow(() => createStage(makeCtx(), { maxNodes: 4 }));
+});
+
+// ============================================================================
+// D8 "Sprites": the LANE_VERSION 1 -> 2 migration delta, asserted explicitly.
+// The v2.x lane-freeze snapshot (test/24) no longer matches BY DESIGN -- this
+// test pins WHAT changed, so a future LANE_VERSION bump has a companion delta
+// test of its own to update, rather than silently drifting the old snapshot.
+// ============================================================================
+
+test('D8 migration delta: LANE_VERSION 1 -> 2 added spriteW/spriteH lanes + DRAW_SPRITE, and consumed (never renumbered) the BILLBOARD bit', () => {
+  assert.equal(LANE_VERSION, 2, 'the migrated contract must read LANE_VERSION=2');
+  assert.equal(version, '3.0.0', 'the semver export must read the D8 cut, 3.0.0');
+
+  const s = createStage(makeCtx(), { maxNodes: 4, width: 800, height: 600 });
+  const D = s.nodes.data;
+
+  // The two NEW per-node lanes (Table A additions), present and correctly typed.
+  assert.ok('spriteW' in D, 'spriteW lane must be present post-migration');
+  assert.ok('spriteH' in D, 'spriteH lane must be present post-migration');
+  assert.ok(D.spriteW instanceof Float32Array, 'spriteW must be Float32Array');
+  assert.ok(D.spriteH instanceof Float32Array, 'spriteH must be Float32Array');
+
+  // BILLBOARD ordinal UNCHANGED across the cut (reserved -> consumed, never renumbered).
+  assert.equal(FLAGS.get('BILLBOARD'), 4, 'BILLBOARD ordinal must survive the 1 -> 2 cut unchanged');
+
+  // The new DRAW_SPRITE sentinel is consumed: a billboard node now produces ONE
+  // DRAW_SPRITE draw entry (routed out of the face loop) instead of drawing its
+  // geometry faces -- the concrete behavioral face of the migration delta.
+  const gid = s.geometry(geometry.box(1, 1, 1));
+  const mid = s.material(material({}));
+  const h = s.addNode(gid, mid, { x: 0, y: 0, z: 0, billboard: true, spriteW: 20, spriteH: 20 });
+  void h;
+  s.frame(1 / 60);
+  assert.equal(s._drawCount, 1, 'a billboard node must emit exactly ONE draw entry post-migration');
+  const DRAW_SPRITE = 0xFFFFFFFC;
+  assert.equal(s._draw.face[s._order[0]] >>> 0, DRAW_SPRITE, 'the emitted entry must carry the new DRAW_SPRITE sentinel');
+  assert.equal(s.stats.spritesDrawn, 1, 'spritesDrawn (D8 stat) must count the migrated draw path');
 });
 
 // ============================================================================
@@ -239,23 +281,26 @@ test('consistency: setLayer(h, 2.5) throws for the same reason (Number.isInteger
 });
 
 // ============================================================================
-// stats shape: exactly 17 fields, offthreadStalls + pickHits present.
+// stats shape: exactly 18 fields (D8 adds spritesDrawn, an ADDITIVE stats
+// field -- not a LANE_VERSION concern per LANES.md policy), offthreadStalls +
+// pickHits + spritesDrawn present.
 // ============================================================================
 
 const EXPECTED_STATS_FIELDS = [
   'facesDrawn', 'facesCulled', 'nodesCulled', 'drawCalls', 'tTransform', 'tProject',
   'tSort', 'tPaint', 'facesOverflowed', 'nodesInvalid', 'nodesNonUniform',
-  'nodesOrphaned', 'nodesTotal', 'shadowFacesDrawn', 'offthreadStalls',
+  'nodesOrphaned', 'nodesTotal', 'shadowFacesDrawn', 'spritesDrawn', 'offthreadStalls',
   'facesClipped', 'pickHits',
 ];
 
-test('stats literal has EXACTLY the 17 documented fields, including offthreadStalls and pickHits', () => {
+test('stats literal has EXACTLY the 18 documented fields, including offthreadStalls, pickHits and spritesDrawn (D8)', () => {
   const { s } = baseStage();
   const keys = Object.keys(s.stats);
-  assert.equal(keys.length, 17, 'stats must have exactly 17 fields');
-  assert.deepEqual(new Set(keys), new Set(EXPECTED_STATS_FIELDS), 'stats field SET must match the documented 17 exactly');
+  assert.equal(keys.length, 18, 'stats must have exactly 18 fields');
+  assert.deepEqual(new Set(keys), new Set(EXPECTED_STATS_FIELDS), 'stats field SET must match the documented 18 exactly');
   assert.ok('offthreadStalls' in s.stats, 'offthreadStalls must be present');
   assert.ok('pickHits' in s.stats, 'pickHits must be present');
+  assert.ok('spritesDrawn' in s.stats, 'spritesDrawn (D8) must be present');
   for (const k of keys) assert.equal(typeof s.stats[k], 'number', 'stats.' + k + ' must be a number');
 });
 

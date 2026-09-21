@@ -1,5 +1,5 @@
 /**
- * @zakkster/lite-depth -- Zero-GC Canvas2D software-projected 3D (v2.1.0, contract frozen at v2.0.0 "Freeze")
+ * @zakkster/lite-depth -- Zero-GC Canvas2D software-projected 3D (v3.0.0, contract re-frozen at v3.0.0 "Sprites", LANE_VERSION 2)
  *
  * Zdog's niche — flat-shaded, painter-sorted, stroke-friendly pseudo-3D on a 2D
  * canvas — but arena-backed and allocation-free on the frame loop. Zdog allocates
@@ -38,13 +38,16 @@ const LAYER_SHIFT = DEPTH_BITS;      // layer occupies the high 6 bits (0..63)
 // normative spec. LANE_VERSION COVERS: the per-node arena lane set (names +
 // TypedArray types), the FLAGS bit assignment, the packKey sort-key layout
 // (6 layer bits << 26 | 26 depth bits) AND the linear-in-viewZ quantize curve,
-// the frame-arena lane layout + the 3 cold draw sentinels (DRAW_STROKE /
-// DRAW_CLIP / DRAW_SHADOW), and the D6 Worker wire (the 23-key _sendLaneKeys
-// transfer set + worldNonUnif). It does NOT cover: stats field values or
-// additive stats fields (a minor bump), geometry-store object fields, capacity
-// options, the packed node-box layout (delegated to lite-aabb FORMAT_VERSION),
-// or Motion.js. Bump only when a covered layout changes.
-export const LANE_VERSION = 1;
+// the frame-arena lane layout + the 4 cold draw sentinels (DRAW_STROKE /
+// DRAW_CLIP / DRAW_SHADOW / DRAW_SPRITE), and the D6 Worker wire (the 23-key
+// _sendLaneKeys transfer set + worldNonUnif). It does NOT cover: stats field
+// values or additive stats fields (a minor bump), geometry-store object fields,
+// capacity options, the packed node-box layout (delegated to lite-aabb
+// FORMAT_VERSION), or Motion.js. Bump only when a covered layout changes.
+// v2 (D8 "Sprites"): added the per-node spriteW/spriteH lanes and the DRAW_SPRITE
+// sentinel; consumed the reserved BILLBOARD flag bit (ordinal unchanged). The
+// 23-key Worker transfer set is UNCHANGED -- the sprite lanes stay main-thread.
+export const LANE_VERSION = 2;
 
 // drawFace lane sentinels. A real face index is tiny (F per geometry), so these
 // two top-of-range values can never collide with one. Paint discriminates with a
@@ -58,6 +61,16 @@ const DRAW_CLIP = 0xFFFFFFFE;        // one near-plane-clipped polygon (D4)
 // was `fi >= DRAW_CLIP` in 1.6.0 -- byte-identical cost -- then splits inside the
 // cold branch. Ordered below DRAW_CLIP so the compare still routes every sentinel.
 const DRAW_SHADOW = 0xFFFFFFFD;
+// One flat camera-facing screen-aligned sprite quad (D8 "Sprites"). Like DRAW_CLIP
+// and DRAW_SHADOW it carries its own explicit screen verts in the clipXY/clipRef
+// scratch, so paint discriminates ALL FOUR cold entry kinds with the SAME single
+// `fi >= DRAW_SPRITE` compare that was `fi >= DRAW_SHADOW` in 2.1.0 -- byte-
+// identical cost -- then splits inside the cold branch. Ordered below DRAW_SHADOW
+// so the compare still routes every sentinel out of the real-face fill fast path.
+const DRAW_SPRITE = 0xFFFFFFFC;
+// Default sprite screen size (full width/height in pixels) seeded on every node,
+// so a billboard set without an explicit size still emits a visible, non-zero quad.
+const SPRITE_DEFAULT_PX = 16;
 // View-space depth nudge (toward the camera) added to a shadow's ground centroid
 // so a shadow paints ON TOP of a ground plane it is coincident with, within the
 // same painter layer. Tiny + cold (shadow emission only); z is negative, so +bias
@@ -82,12 +95,13 @@ const F_STROKE = 1 << FLAGS.get('STROKE');
 const F_NONUNIF = 1 << FLAGS.get('NON_UNIFORM_SCALE');
 const F_PICKABLE = 1 << FLAGS.get('PICKABLE');
 const F_CAST_SHADOW = 1 << FLAGS.get('CAST_SHADOW');
-// FLAGS D-14 (D5): every bit above is consumed by code. BILLBOARD (below) has no
-// internal draw consumer yet -- its bit is kept in sync with the Billboard tag so a
-// consumer can walk billboards in O(members), and it is RESERVED for a screen-facing
-// billboard pass. Milestone: revisit at D8 "Sprites" (roadmap); until then the tag
-// is maintained but nothing in this module reads it.
-const F_BILLBOARD = 1 << FLAGS.get('BILLBOARD'); // reserved: D8 Sprites (no draw consumer in 2.0.0)
+// FLAGS D-14 (D5): every bit above is consumed by code. BILLBOARD (below) is
+// consumed by the D8 sprite pass: its bit routes a node OUT of the per-face loop
+// and into emitSprite (a flat camera-facing screen-aligned quad), and is kept in
+// sync with the Billboard tag so a consumer can still walk billboards in
+// O(members). FLAGS is FULL at 8/8 -- the sprite pass REUSES this bit, it does not
+// add one (adding a bit would invalidate the LANE_VERSION cut).
+const F_BILLBOARD = 1 << FLAGS.get('BILLBOARD'); // consumed by the D8 sprite pass (emitSprite)
 
 /* ───────────────────────── math kernels (out-param) ─────────────────────── */
 // No Vec3/Mat4 classes. Everything writes into caller buffers; module-level
@@ -431,6 +445,14 @@ export function createStage(ctx, opts) {
     flags: Uint32Array,       // lite-fastbit32 layout
     layer: Uint8Array,        // 0..63 painter layer
     bias: Float64Array,       // depth bias (view-space units)
+    // spriteW / spriteH (D8): the billboard's full width/height in SCREEN PIXELS.
+    // A sprite is a flat camera-facing quad sized in screen space, so it holds a
+    // constant pixel size at any depth (unlike world-space scale). Consumed on the
+    // main thread in emitSprite only; like matEff these are NON-MEMBERS of the D6
+    // Worker transfer set (_sendLaneKeys stays length 23) -- the sprite emit never
+    // runs off-thread, so an off-thread round trip cannot drop a size.
+    spriteW: Float32Array,    // sprite full width  in screen px (D8)
+    spriteH: Float32Array,    // sprite full height in screen px (D8)
   });
 
   // D5 membership tags (lite-arena registerTag = zero-payload SparseSet). Each of
@@ -442,7 +464,7 @@ export function createStage(ctx, opts) {
   // component) / clear (auto: arena.clear drops every component count to 0).
   const Pickable = arena.registerTag();        // mirrors F_PICKABLE
   const ShadowCaster = arena.registerTag();    // mirrors F_CAST_SHADOW
-  const Billboard = arena.registerTag();       // mirrors F_BILLBOARD (reserved; see FLAGS D-14)
+  const Billboard = arena.registerTag();       // mirrors F_BILLBOARD (consumed by the D8 sprite pass; see FLAGS D-14)
   // Culled is NOT flag-backed: it is a per-FRAME derived set, reconciled by
   // syncCulled() from this frame's screen/depth rejection (cullStamp lane), walking
   // ONLY ShadowCaster + Pickable members (O(members)). It bounds the shadow pass
@@ -624,7 +646,7 @@ export function createStage(ctx, opts) {
     // path, no cost to the fully-front fast path either way.
     clipNear: true,
     _signals: null,
-    stats: { facesDrawn: 0, facesCulled: 0, nodesCulled: 0, drawCalls: 0, tTransform: 0, tProject: 0, tSort: 0, tPaint: 0, facesOverflowed: 0, nodesInvalid: 0, nodesNonUniform: 0, nodesOrphaned: 0, nodesTotal: 0, shadowFacesDrawn: 0, offthreadStalls: 0, facesClipped: 0, pickHits: 0 },
+    stats: { facesDrawn: 0, facesCulled: 0, nodesCulled: 0, drawCalls: 0, tTransform: 0, tProject: 0, tSort: 0, tPaint: 0, facesOverflowed: 0, nodesInvalid: 0, nodesNonUniform: 0, nodesOrphaned: 0, nodesTotal: 0, shadowFacesDrawn: 0, spritesDrawn: 0, offthreadStalls: 0, facesClipped: 0, pickHits: 0 },
     _topoDirty: true,
     // read-only views of the current draw ordering (observation handles only).
     // Accessors declared in the literal so they are part of the stage's initial
@@ -698,6 +720,39 @@ export function createStage(ctx, opts) {
   };
 
   stage.addNode = (geomId, matId, init) => {
+    // Fail closed BEFORE any allocation. Every door that can throw is validated here,
+    // reading from the arguments (never from a dense slot), so a rejected addNode
+    // never leaves an orphaned LIVE arena slot behind (arena.spawn() runs only after
+    // all guards pass). geomId must be a registered geometry id -- line-of-body reads
+    // geometries[geomId].kind, which would throw AFTER spawn on a bad id (mirrors the
+    // setMaterialOverride matId guard). matId is intentionally NOT validated here.
+    if (!(Number.isInteger(geomId) && geomId >= 0 && geomId < geometries.length)) {
+      throw new Error('lite-depth: addNode(geomId, matId, init) needs a registered geometry id (0..' + (geometries.length - 1) + '), got ' + geomId);
+    }
+    // Hoisted init validation (must throw before spawn): layer / spriteW / spriteH.
+    let L = 0, spW = SPRITE_DEFAULT_PX, spH = SPRITE_DEFAULT_PX;
+    if (init) {
+      if (init.layer !== undefined) {
+        // Fail closed (BREAKING in 2.0.0): a layer outside 0..63 was silently
+        // & 63-wrapped before. Cold path (addNode), so the guard costs nothing
+        // per frame. Number.isInteger rejects null, NaN, undefined, and any
+        // non-integer (e.g. 2.5) -- null is not zero.
+        L = init.layer;
+        if (!(Number.isInteger(L) && L >= 0 && L <= 63)) throw new Error('lite-depth: layer=' + L +
+          ' out of range -- a painter layer must be an integer in 0..63 (64 layers). Did you mean layer: ' + ((L | 0) & 63) + '?');
+      }
+      // Sprite screen-px size init (D8). Same fail-closed door as setSpriteSize:
+      // a non-finite or <= 0 size is an error naming the arg, never a silent skip.
+      if (init.spriteW !== undefined) {
+        if (!(Number.isFinite(init.spriteW) && init.spriteW > 0)) throw new Error('lite-depth: addNode: spriteW=' + init.spriteW + ' -- sprite width must be a finite number > 0 (screen px).');
+        spW = init.spriteW;
+      }
+      if (init.spriteH !== undefined) {
+        if (!(Number.isFinite(init.spriteH) && init.spriteH > 0)) throw new Error('lite-depth: addNode: spriteH=' + init.spriteH + ' -- sprite height must be a finite number > 0 (screen px).');
+        spH = init.spriteH;
+      }
+    }
+    // All doors passed -- now allocate the slot and assign the validated values.
     const h = arena.spawn();
     const d = nodes.add(h);
     const D = nodes.data;
@@ -706,21 +761,12 @@ export function createStage(ctx, opts) {
     D.sx[d] = 1; D.sy[d] = 1; D.sz[d] = 1;
     D.parent[d] = 0; D.geom[d] = geomId; D.mat[d] = matId; D.matEff[d] = matId;
     D.flags[d] = F_VISIBLE | F_DIRTY | (geometries[geomId].kind === 'stroke' ? F_STROKE : 0);
-    D.layer[d] = 0; D.bias[d] = 0;
+    D.layer[d] = L; D.bias[d] = 0;
+    D.spriteW[d] = spW; D.spriteH[d] = spH;
     if (init) {
       if (init.x !== undefined) D.px[d] = init.x;
       if (init.y !== undefined) D.py[d] = init.y;
       if (init.z !== undefined) D.pz[d] = init.z;
-      if (init.layer !== undefined) {
-        // Fail closed (BREAKING in 2.0.0): a layer outside 0..63 was silently
-        // & 63-wrapped before. Cold path (addNode), so the guard costs nothing
-        // per frame. Number.isInteger rejects null, NaN, undefined, and any
-        // non-integer (e.g. 2.5) -- null is not zero.
-        const L = init.layer;
-        if (!(Number.isInteger(L) && L >= 0 && L <= 63)) throw new Error('lite-depth: layer=' + L +
-          ' out of range -- a painter layer must be an integer in 0..63 (64 layers). Did you mean layer: ' + ((L | 0) & 63) + '?');
-        D.layer[d] = L;
-      }
       if (init.parent) D.parent[d] = init.parent;
       if (init.pickable) D.flags[d] |= F_PICKABLE;
       if (init.castShadow) D.flags[d] |= F_CAST_SHADOW;
@@ -784,6 +830,19 @@ export function createStage(ctx, opts) {
   stage.setPickable = (h, on) => { const d = nodes.idx(h), D = nodes.data; if (on) { D.flags[d] |= F_PICKABLE; Pickable.add(h); } else { D.flags[d] &= ~F_PICKABLE; Pickable.remove(h); } };
   stage.setCastShadow = (h, on) => { const d = nodes.idx(h), D = nodes.data; if (on) { D.flags[d] |= F_CAST_SHADOW; ShadowCaster.add(h); } else { D.flags[d] &= ~F_CAST_SHADOW; ShadowCaster.remove(h); } };
   stage.setBillboard = (h, on) => { const d = nodes.idx(h), D = nodes.data; if (on) { D.flags[d] |= F_BILLBOARD; Billboard.add(h); } else { D.flags[d] &= ~F_BILLBOARD; Billboard.remove(h); } };
+  // Sprite screen-px size (D8). COLD: a single lane write per user action. The size
+  // is the flat camera-facing quad's FULL width/height in screen pixels; it does not
+  // scale with depth. The spriteW/spriteH lanes are NOT in the Worker transfer set
+  // (like matEff), so no detach gate is needed -- they are always home. Fail closed
+  // BEFORE any write: a dead / recycled handle (isAlive), and a non-finite or <= 0 w
+  // or h, each throw a colon-form error naming the offending arg (null is not zero).
+  stage.setSpriteSize = (h, w, hh) => {
+    if (!arena.isAlive(h)) throw new Error('lite-depth: setSpriteSize(h, w, h) refused -- handle ' + h + ' is dead or recycled (isAlive check). A stale handle must never resize a live node.');
+    if (!(Number.isFinite(w) && w > 0)) throw new Error('lite-depth: setSpriteSize: w=' + w + ' -- sprite width must be a finite number > 0 (screen px).');
+    if (!(Number.isFinite(hh) && hh > 0)) throw new Error('lite-depth: setSpriteSize: h=' + hh + ' -- sprite height must be a finite number > 0 (screen px).');
+    const d = nodes.idx(h), D = nodes.data; D.spriteW[d] = w; D.spriteH[d] = hh;
+    return stage;
+  };
   stage.remove = (h) => { arena.despawn(h); stage._topoDirty = true; _structureEpoch = (_structureEpoch + 1) >>> 0; };
   stage.resize = (w, hh, dpr) => { stage.width = w; stage.height = hh; stage.dpr = dpr || stage.dpr; _vx0 = 0; _vy0 = 0; _vx1 = w; _vy1 = hh; };
 
@@ -1195,7 +1254,7 @@ export function createStage(ctx, opts) {
     const D = nodes.data, count = nodes.count;
     if (stage._topoDirty) rebuildTopo();
     const st = stage.stats;
-    st.facesDrawn = 0; st.facesCulled = 0; st.nodesCulled = 0; st.drawCalls = 0; st.shadowFacesDrawn = 0; st.facesClipped = 0;
+    st.facesDrawn = 0; st.facesCulled = 0; st.nodesCulled = 0; st.drawCalls = 0; st.shadowFacesDrawn = 0; st.spritesDrawn = 0; st.facesClipped = 0;
     // Observability hooks. Integer stores OUTSIDE both hot loops: nodesTotal is
     // the live node count; facesOverflowed is reset here and fires per NODE in the
     // collect pass (the overflow door); nodesInvalid is reset here and now fires
@@ -1307,6 +1366,13 @@ export function createStage(ctx, opts) {
         st.nodesInvalid++; continue;
       }
       if (cvz - rad > -near || cvz + rad < -far) { cullStamp[d] = stamp; st.nodesCulled++; continue; }
+
+      // D8 sprite branch: a billboard node draws NO geometry faces -- one masked
+      // test routes it out of the per-face loop and into emitSprite (a flat camera-
+      // facing screen-aligned quad). Placed after the frustum reject, before the
+      // overflow door. ONE masked compare per node; the real-face fast path below is
+      // byte-identical when no node is a billboard.
+      if ((flags[d] & F_BILLBOARD) !== 0) { dc = emitSprite(dc, d, cvz, near, far, zSpan, halfW, halfH, focal, ortho, orthoK, wantBox); continue; }
 
       // overflow door (D-07): two integer compares per NODE, hoisted above both
       // inner loops. If this node's verts or faces would run past the frame-arena
@@ -1570,7 +1636,7 @@ export function createStage(ctx, opts) {
     // compose, then SKIP the project and count the frame as a stall.
     if (!_workerPrimed) { _offthreadSend(count); st.offthreadStalls++; return st; }
     const D = nodes.data;
-    st.facesDrawn = 0; st.facesCulled = 0; st.nodesCulled = 0; st.drawCalls = 0; st.shadowFacesDrawn = 0; st.facesClipped = 0;
+    st.facesDrawn = 0; st.facesCulled = 0; st.nodesCulled = 0; st.drawCalls = 0; st.shadowFacesDrawn = 0; st.spritesDrawn = 0; st.facesClipped = 0;
     st.facesOverflowed = 0; st.nodesInvalid = 0; st.nodesNonUniform = 0; st.nodesTotal = count;
 
     // cache lane refs (monomorphic locals)
@@ -1641,6 +1707,13 @@ export function createStage(ctx, opts) {
         st.nodesInvalid++; continue;
       }
       if (cvz - rad > -near || cvz + rad < -far) { cullStamp[d] = stamp; st.nodesCulled++; continue; }
+
+      // D8 sprite branch: a billboard node draws NO geometry faces -- one masked
+      // test routes it out of the per-face loop and into emitSprite (a flat camera-
+      // facing screen-aligned quad). Placed after the frustum reject, before the
+      // overflow door. ONE masked compare per node; the real-face fast path below is
+      // byte-identical when no node is a billboard.
+      if ((flags[d] & F_BILLBOARD) !== 0) { dc = emitSprite(dc, d, cvz, near, far, zSpan, halfW, halfH, focal, ortho, orthoK, wantBox); continue; }
 
       // overflow door (D-07): two integer compares per NODE, hoisted above both
       // inner loops. If this node's verts or faces would run past the frame-arena
@@ -2039,6 +2112,62 @@ export function createStage(ctx, opts) {
     for (let i = 0; i < pkn; i++) { const h = pk[i]; if (cs[nodes.idx(h)] === stamp) Culled.add(h); else Culled.remove(h); }
   }
 
+  // Cold: camera-facing screen-aligned sprite pass (D8 "Sprites"). Called from both
+  // frame bodies for a VISIBLE, non-culled billboard node (the F_BILLBOARD branch),
+  // AFTER the same frustum reject the geometry path uses. Emits ONE DRAW_SPRITE
+  // entry: project the node CENTER (its world origin) to screen, build a screen-space
+  // quad [cx +/- spriteW/2, cy +/- spriteH/2] into the SAME clipXY/clipRef explicit-
+  // vertex scratch DRAW_CLIP/DRAW_SHADOW use, and key it with the FROZEN
+  // packKey(layer, quantize(centerViewZ + bias)) -- no key-format change. The size is
+  // screen pixels, so the quad does NOT scale with depth (the capability that earns
+  // the major). Shade is the material's fully-lit LUT step (matK-1): a camera-facing
+  // quad has no meaningful world normal, so it reads at its designed color -- a
+  // DESIGN DECISION, not dot(normal,light). Fills the node screen-box lane from the
+  // quad (axis-aligned, so box === quad extents) so pick / nearest / pickSet resolve
+  // sprites. Fail closed: a center behind near (or a NaN centerViewZ) or a non-finite
+  // projected center emits NOTHING (never a phantom quad). cvz is the caller's already-
+  // computed center view-space z, so both frame bodies key f64-identically.
+  function emitSprite(dc, d, cvz, near, far, zSpan, halfW, halfH, focal, ortho, orthoK, wantBox) {
+    if (!(cvz <= -near)) return dc;                    // center behind near (or NaN) -> skip, fail closed
+    const D = nodes.data, st = stage.stats;
+    const V = stage.camera.view;
+    const wcx = D.m3[d], wcy = D.m7[d], wcz = D.m11[d];
+    const vx = V[0] * wcx + V[1] * wcy + V[2] * wcz + V[3];
+    const vy = V[4] * wcx + V[5] * wcy + V[6] * wcz + V[7];
+    let cx, cy;
+    if (ortho) { cx = halfW + vx * orthoK; cy = halfH - vy * orthoK; }
+    else { const inv = focal / (-cvz); cx = halfW + vx * inv; cy = halfH - vy * inv; }
+    if (!(Number.isFinite(cx) && Number.isFinite(cy))) return dc;   // non-finite center -> skip, fail closed
+    if (dc >= maxDrawFaces) { st.facesOverflowed++; return dc; }     // draw-list overflow
+    ensureClip();
+    const cw = clipXY, cr = clipRef, capVerts = cw.length >> 1;
+    const w0 = _clipWrite;
+    if (w0 + 4 > capVerts) { st.facesOverflowed++; return dc; }      // sprite/clip vert overflow
+    const hw = D.spriteW[d] * 0.5, hh = D.spriteH[d] * 0.5;
+    const x0 = cx - hw, x1 = cx + hw, y0 = cy - hh, y1 = cy + hh;
+    cw[w0 * 2] = x0; cw[w0 * 2 + 1] = y0;
+    cw[(w0 + 1) * 2] = x1; cw[(w0 + 1) * 2 + 1] = y0;
+    cw[(w0 + 2) * 2] = x1; cw[(w0 + 2) * 2 + 1] = y1;
+    cw[(w0 + 3) * 2] = x0; cw[(w0 + 3) * 2 + 1] = y1;
+    // Node screen-box lane from the axis-aligned quad extents (so pick/nearest/pickSet
+    // resolve the sprite). Gated on wantBox exactly like the face path -- pick REQUIRES
+    // wantBox (dirtyRect or a bound index), so an ungated write would be wasted -- and
+    // froundOut-expanded OUTWARD (same as the face box) so a pick at the exact quad edge
+    // still hits (the f64->f32 cast never shrinks the box inward).
+    if (wantBox) {
+      const j = d << 2;
+      nodeBox[j] = froundOut(x0, -1); nodeBox[j + 1] = froundOut(y0, -1);
+      nodeBox[j + 2] = froundOut(x1, 1); nodeBox[j + 3] = froundOut(y1, 1);
+    }
+    const bias = D.bias[d];
+    drawKey[dc] = packKey(D.layer[d], quantize(cvz + bias, near, far, zSpan));
+    drawNode[dc] = d; drawFace[dc] = DRAW_SPRITE; cr[dc] = (w0 << 5) | 4;
+    matOverride[dc] = D.matEff[d]; shadeL[dc] = materials[D.matEff[d]].K - 1;  // fully-lit LUT step
+    _clipWrite = w0 + 4;
+    dc++;
+    return dc;
+  }
+
   // Cold: flat ground-shadow pass (D5). For every non-culled ShadowCaster, flatten
   // each face onto the world plane y=0 along the light direction, project to screen,
   // and append ONE draw entry per face to the SAME draw list -- a DRAW_SHADOW polygon
@@ -2165,9 +2294,9 @@ export function createStage(ctx, opts) {
       const g = geometries[geomL[d]], mat = materials[matOverride[e]];
       const base = vertBase[d];
 
-      // Sentinel split: one `fi >= DRAW_SHADOW` compare (same cost as the 1.6.0
-      // `fi >= DRAW_CLIP`) routes all three cold entry kinds out of the fill path.
-      if (fi >= DRAW_SHADOW) {
+      // Sentinel split: one `fi >= DRAW_SPRITE` compare (same cost as the 2.1.0
+      // `fi >= DRAW_SHADOW`) routes all FOUR cold entry kinds out of the fill path.
+      if (fi >= DRAW_SPRITE) {
         if (fi === DRAW_STROKE) {  // stroke polyline
           if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; c.stroke(); st.drawCalls++; } open = false; curStyle = null; }
           c.strokeStyle = mat.stroke || mat.lut[mat.K - 1];
@@ -2177,11 +2306,12 @@ export function createStage(ctx, opts) {
           c.stroke(); st.drawCalls++; st.facesDrawn++;
           continue;
         }
-        // DRAW_CLIP (near-clipped face) or DRAW_SHADOW (flat ground shadow): both are
-        // explicit-vertex polygons in clipXY; clipRef packs the start vertex (>> 5)
-        // and vertex count (& 31). Style-run-batched like a fill. Counted separately:
-        // a shadow bumps shadowFacesDrawn so a caster is never double-counted in
-        // facesDrawn (its own faces already counted below).
+        // DRAW_CLIP (near-clipped face), DRAW_SHADOW (flat ground shadow) or
+        // DRAW_SPRITE (camera-facing billboard quad): all three are explicit-vertex
+        // polygons in clipXY; clipRef packs the start vertex (>> 5) and vertex count
+        // (& 31). Style-run-batched like a fill. Counted separately: a shadow bumps
+        // shadowFacesDrawn and a sprite bumps spritesDrawn, so a caster/billboard is
+        // never miscounted in facesDrawn.
         const ref = clipRef[e], cvN = ref & 31, cw0 = ref >>> 5;
         const cstyle = mat.lut[shadeL[e]], cfill = mat.fill, cstroke = mat.stroke;
         if (cstyle !== curStyle || cfill !== curFill || cstroke !== curStroke) {
@@ -2190,7 +2320,7 @@ export function createStage(ctx, opts) {
         }
         for (let k = 0; k < cvN; k++) { const X = clipXY[(cw0 + k) * 2], Y = clipXY[(cw0 + k) * 2 + 1]; if (k === 0) c.moveTo(X, Y); else c.lineTo(X, Y); }
         c.closePath();
-        if (fi === DRAW_SHADOW) st.shadowFacesDrawn++; else st.facesDrawn++;
+        if (fi === DRAW_SHADOW) st.shadowFacesDrawn++; else if (fi === DRAW_SPRITE) st.spritesDrawn++; else st.facesDrawn++;
         continue;
       }
 
@@ -2215,4 +2345,4 @@ export function createStage(ctx, opts) {
   return stage;
 }
 
-export const version = '2.1.0';
+export const version = '3.0.0';

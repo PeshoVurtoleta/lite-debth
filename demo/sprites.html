@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="scope">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>lite-depth - sprites - screen-sized camera-facing billboards</title>
+    <style>
+        :root {
+            --bg: #05070a;
+            --bg: oklch(0.13 0.014 250);
+            --panel: #0a0f14;
+            --panel: oklch(0.18 0.018 250);
+            --line: #16202a;
+            --line: oklch(0.27 0.022 250);
+            --ink: #b8cbd4;
+            --ink: oklch(0.82 0.021 250);
+            --dim: #5f7480;
+            --dim: oklch(0.58 0.020 250);
+            --green: #5fe3a1;
+            --green: oklch(0.86 0.17 158);
+            --amber: #e8b45f;
+            --amber: oklch(0.82 0.14 78);
+            --grid: #0d141a;
+            --grid: oklch(0.20 0.018 250);
+            --radius: 0.375rem;
+            --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: repeating-linear-gradient(0deg, transparent 0 2rem, var(--grid) 2rem 2.0625rem),
+            repeating-linear-gradient(90deg, transparent 0 2rem, var(--grid) 2rem 2.0625rem),
+            var(--bg);
+            color: var(--ink);
+            font: 0.8125rem/1.55 var(--mono);
+            min-height: 100dvh;
+            padding: 1rem;
+        }
+
+        .shell { max-width: 72rem; margin: 0 auto; }
+
+        header {
+            display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap;
+            padding-bottom: 0.75rem; border-bottom: 1px solid var(--line);
+        }
+        h1 { font-size: 1rem; font-weight: 600; letter-spacing: -0.01em; }
+        h1 b { color: var(--green); }
+        .tag { color: var(--dim); }
+
+        .stage-wrap {
+            position: relative; margin-top: 0.75rem;
+            border: 1px solid var(--line); border-radius: var(--radius);
+            overflow: hidden; background: var(--panel);
+            aspect-ratio: 16 / 10; touch-action: none; cursor: grab;
+        }
+        .stage-wrap:active { cursor: grabbing; }
+        canvas { display: block; width: 100%; height: 100%; }
+
+        .controls {
+            display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;
+            margin-top: 0.75rem;
+        }
+        button {
+            font: inherit; color: var(--ink); background: var(--panel);
+            border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 0.35rem 0.7rem; cursor: pointer;
+        }
+        button[aria-pressed="true"] { border-color: var(--green); color: var(--green); }
+        @media (hover: hover) { button:hover { border-color: var(--dim); } }
+        .sep { flex: 1 1 auto; }
+
+        .hud {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+            gap: 0.5rem; margin-top: 0.75rem;
+        }
+        .cell {
+            border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 0.45rem 0.6rem; background: var(--panel);
+        }
+        .cell .k { color: var(--dim); font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.04em; }
+        .cell .v { color: var(--ink); font-variant-numeric: tabular-nums; }
+        .badge { color: var(--green); }
+        p.note { margin-top: 0.75rem; color: var(--dim); max-width: 60rem; }
+        code { color: var(--amber); }
+    </style>
+</head>
+<body>
+<div class="shell">
+    <header>
+        <h1>node.<b>billboard</b> sprites</h1>
+        <span class="tag">flat camera-facing quads sized in SCREEN PIXELS -- constant on screen at any depth</span>
+    </header>
+
+    <div class="stage-wrap" id="stage-wrap">
+        <canvas id="stage"></canvas>
+    </div>
+
+    <div class="controls">
+        <button id="btn-auto" aria-pressed="true">auto-orbit</button>
+        <button id="btn-pulse" aria-pressed="true">zoom pulse</button>
+        <button id="btn-lo">sprite px -</button>
+        <button id="btn-hi">sprite px +</button>
+        <span class="sep"></span>
+        <span class="badge" id="badge">frame body: 0 B/frame | 0 major GC</span>
+    </div>
+
+    <div class="hud">
+        <div class="cell"><div class="k">fps</div><div class="v" id="h-fps">-</div></div>
+        <div class="cell"><div class="k">frame ms</div><div class="v" id="h-ms">-</div></div>
+        <div class="cell"><div class="k">sprites drawn</div><div class="v" id="h-sd">-</div></div>
+        <div class="cell"><div class="k">faces drawn</div><div class="v" id="h-fd">-</div></div>
+        <div class="cell"><div class="k">sprite px</div><div class="v" id="h-px">-</div></div>
+        <div class="cell"><div class="k">picked</div><div class="v" id="h-pick">none</div></div>
+    </div>
+
+    <p class="note">
+        Each floating orb carries a <b>billboard sprite</b> marker
+        (<code>addNode(g, m, { billboard: true, spriteW, spriteH })</code>). The orbs are
+        real meshes: they shrink as the camera pulls back. The square markers are sized in
+        <b>screen pixels</b>, so they hold the SAME on-screen size at any depth -- the
+        capability that earns v3.0.0 (<code>LANE_VERSION 2</code>). Watch the <b>zoom
+        pulse</b>: orbs breathe, markers do not. <b>Click a marker</b> to pick it
+        (<code>stage.pick</code> over the sprite's screen quad) -- it recolors via
+        <code>setMaterialOverride</code>. Sprites sort in the same painter draw list as the
+        meshes (a marker behind an orb is occluded). Add <code>#profile</code> to the URL
+        for the dev forced-reflow gate.
+    </p>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "@zakkster/lite-depth": "../Depth.js",
+    "@zakkster/lite-arena": "https://esm.sh/@zakkster/lite-arena@1.9",
+    "@zakkster/lite-fastbit32": "https://esm.sh/@zakkster/lite-fastbit32@1.2",
+    "@zakkster/lite-aabb": "https://esm.sh/@zakkster/lite-aabb@2",
+    "@zakkster/lite-layout-profiler": "https://esm.sh/@zakkster/lite-layout-profiler@1"
+  }
+}
+</script>
+
+<script type="module">
+    import { createStage, geometry, material, updateCamera, version, LANE_VERSION } from '@zakkster/lite-depth';
+
+    /* ---- scene parameters ---- */
+    const M = 14;                 // orb + marker pairs
+
+    /* ---- cached DOM refs (every lookup at init; none in a handler or loop) ---- */
+    const $wrap = document.getElementById('stage-wrap');
+    const $stage = document.getElementById('stage');
+    const $badge = document.getElementById('badge');
+    const $fps = document.getElementById('h-fps'), $ms = document.getElementById('h-ms');
+    const $sd = document.getElementById('h-sd'), $fd = document.getElementById('h-fd');
+    const $px = document.getElementById('h-px'), $pick = document.getElementById('h-pick');
+    const $btnAuto = document.getElementById('btn-auto');
+    const $btnPulse = document.getElementById('btn-pulse');
+    const $btnLo = document.getElementById('btn-lo'), $btnHi = document.getElementById('btn-hi');
+
+    /* ---- throttled textContent write (touches the DOM only on change) ---- */
+    const hud = ($el, val) => { if ($el._v !== val) { $el._v = val; $el.textContent = val; } };
+    const f2 = (x) => (Math.round(x * 100) / 100).toFixed(2);
+
+    /* ---- stage (sized generously; a fixed, static scene: no per-frame add/remove) ---- */
+    const stage = createStage($stage.getContext('2d'), {
+        width: 960, height: 600, dpr: 1,
+        maxNodes: M * 2 + 8,
+        maxVerts: (M + 4) * 128,
+        maxDrawFaces: (M + 4) * 64,
+        maxClipVerts: 8000,
+        camera: { radius: 26, theta: 0.7, phi: 1.0, near: 0.5, far: 220, fov: 0.9, targetY: 0 }
+    });
+    const cam = stage.camera;
+    stage.dirtyRect = true;       // required so pick()/nearest() have the screen-box lane
+    stage.light[0] = -0.4; stage.light[1] = -0.8; stage.light[2] = -0.45;
+
+    /* ---- geometry + materials (registered once, referenced by id) ---- */
+    const gOrb = stage.geometry(geometry.sphere(0.7, 12, 8));
+    const gGround = stage.geometry(geometry.plane(60, 60));
+    const orbMat = stage.material(material({ r: 80, g: 130, b: 210, ambient: 0.35, steps: 40 }));
+    const groundMat = stage.material(material({ r: 14, g: 20, b: 30, ambient: 0.6, steps: 20 }));
+    const markMat = stage.material(material({ r: 235, g: 190, b: 95, ambient: 1 }));   // flat marker
+    const hiMat = stage.material(material({ r: 95, g: 235, b: 160, ambient: 1 }));      // picked highlight
+
+    stage.addNode(gGround, groundMat, { x: 0, y: -3.2, z: 0, layer: 0 });
+
+    /* ---- orbs first (dense 1..M), then markers (dense M+1..2M): a static layout so a
+       picked dense index maps back to a marker without a per-frame lookup table. ---- */
+    const orb = new Array(M), mark = new Array(M);
+    const ox = new Float64Array(M), oy = new Float64Array(M), oz = new Float64Array(M);
+    for (let i = 0; i < M; i++) {
+        const a = (i / M) * 6.2831853, r = 6 + (i % 4) * 2.2;
+        ox[i] = r * Math.cos(a); oy[i] = ((i % 5) - 2) * 1.6; oz[i] = r * Math.sin(a);
+        orb[i] = stage.addNode(gOrb, orbMat, { x: ox[i], y: oy[i], z: oz[i], layer: 1 });
+    }
+    let spritePx = 22;
+    for (let i = 0; i < M; i++) {
+        // the marker floats just above its orb; screen-sized, pickable
+        mark[i] = stage.addNode(gOrb, markMat, {
+            x: ox[i], y: oy[i] + 1.4, z: oz[i], layer: 2,
+            billboard: true, spriteW: spritePx, spriteH: spritePx, pickable: true,
+        });
+    }
+    const MARK_DENSE0 = 1 + M;    // first marker's dense index (ground=0, orbs=1..M)
+
+    /* ---- controls (cold path) ---- */
+    let auto = true, pulse = true;
+    $btnAuto.addEventListener('click', () => { auto = !auto; $btnAuto.setAttribute('aria-pressed', auto); });
+    $btnPulse.addEventListener('click', () => { pulse = !pulse; $btnPulse.setAttribute('aria-pressed', pulse); });
+    function resize(px) {
+        spritePx = Math.max(6, Math.min(64, px));
+        for (let i = 0; i < M; i++) stage.setSpriteSize(mark[i], spritePx, spritePx);
+        hud($px, spritePx + ' px');
+    }
+    $btnLo.addEventListener('click', () => resize(spritePx - 4));
+    $btnHi.addEventListener('click', () => resize(spritePx + 4));
+
+    /* ---- pointer: drag to orbit (movementX/Y, no layout read), wheel to zoom, click to pick.
+       A click is pointerup with no meaningful drag; pick coords use offsetX/Y (no reflow). ---- */
+    const pickOut = new Int32Array(1);     // pre-allocated, reused (0 alloc per pick)
+    let selected = -1;                     // dense index of the picked marker, or -1
+    let downX = 0, downY = 0, moved = false, dragging = false;
+    $wrap.addEventListener('pointerdown', (e) => {
+        dragging = true; moved = false; downX = e.clientX; downY = e.clientY;
+        $wrap.setPointerCapture(e.pointerId);
+    });
+    $wrap.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        if (!moved && (Math.abs(e.clientX - downX) > 3 || Math.abs(e.clientY - downY) > 3)) moved = true;
+        cam.theta -= e.movementX * 0.006;
+        cam.phi = Math.max(0.2, Math.min(1.4, cam.phi - e.movementY * 0.005));
+        updateCamera(cam);
+    });
+    $wrap.addEventListener('pointerup', (e) => {
+        dragging = false; $wrap.releasePointerCapture(e.pointerId);
+        if (moved) return;                 // it was a drag-orbit, not a pick
+        if (stage.pick(e.offsetX, e.offsetY, pickOut) === 1) {
+            const d = pickOut[0];
+            if (selected >= 0) stage.setMaterialOverride(mark[selected - MARK_DENSE0], -1);
+            selected = d;
+            stage.setMaterialOverride(mark[d - MARK_DENSE0], hiMat);
+            hud($pick, 'marker #' + (d - MARK_DENSE0));
+        } else {
+            if (selected >= 0) stage.setMaterialOverride(mark[selected - MARK_DENSE0], -1);
+            selected = -1; hud($pick, 'none');
+        }
+    });
+    $wrap.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        cam.radius = Math.max(10, Math.min(90, cam.radius + Math.sign(e.deltaY) * 3));
+        updateCamera(cam);
+    }, { passive: false });
+
+    /* ---- sizing: one ResizeObserver caches ints; fit() reads the flag, never the DOM per frame ---- */
+    let cssW = 1, cssH = 1, fitDirty = true;
+    const ro = new ResizeObserver((entries) => {
+        const cr = entries[0].contentRect;
+        cssW = Math.max(1, Math.round(cr.width));
+        cssH = Math.max(1, Math.round(cr.height));
+        fitDirty = true;
+    });
+    ro.observe($wrap);
+    function fit() {
+        if (!fitDirty) return;
+        fitDirty = false;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cw = (cssW * dpr) | 0, ch = (cssH * dpr) | 0;
+        if ($stage.width !== cw || $stage.height !== ch) { $stage.width = cw; $stage.height = ch; stage.resize(cssW, cssH, dpr); }
+    }
+
+    /* ---- frame loop: 0 B/frame (no literals, closures, or allocations in the body) ---- */
+    let last = performance.now(), frame = 0, fps = 60, t = 0;
+    function loop(now) {
+        const dt = now - last; last = now;
+        frame++; t += dt;
+        fit();
+        if (auto) { cam.theta += dt * 0.0002; updateCamera(cam); }
+        if (pulse) { cam.radius = 34 + Math.sin(t * 0.0006) * 22; updateCamera(cam); }
+        const s = stage.frame(dt);
+        if ((frame & 7) === 0) {
+            fps += (1000 / dt - fps) * 0.15;
+            hud($fps, Math.round(fps));
+            hud($ms, f2(dt));
+            hud($sd, '' + s.spritesDrawn);
+            hud($fd, '' + s.facesDrawn);
+        }
+        requestAnimationFrame(loop);
+    }
+
+    hud($px, spritePx + ' px');
+    hud($badge, 'frame body: 0 B/frame | 0 major GC');
+    document.title = 'lite-depth v' + version + ' (LANE_VERSION ' + LANE_VERSION + ') - sprites';
+    requestAnimationFrame(loop);
+
+    /* ---- #profile: dev-only forced-reflow gate (dormant unless the hash asks).
+       Imports @zakkster/lite-layout-profiler ONLY at '#profile'. Never in files[]. ---- */
+    if (location.hash === '#profile') {
+        import('@zakkster/lite-layout-profiler').then((m) => { window.__layout = m.createLayoutProfiler({ warnToConsole: true }); }).catch(() => {});
+        window.addEventListener('unload', () => { if (window.__layout) window.__layout.destroy(); });
+    }
+</script>
+</body>
+</html>

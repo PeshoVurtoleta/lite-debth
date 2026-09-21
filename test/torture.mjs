@@ -103,6 +103,14 @@ const STAGE_CAP = 64;       // per-cycle stage capacity (N spawns + slack)
 const DENSE = 2000;         // Phase B/C dense node population (to capacity)
 const HOT_FRAMES = 20000;   // Phase B measured frames
 const CTRL_FRAMES = 4000;   // Phase C control frames (retains per-face allocs)
+// D8 "Sprites": billboard markers added to every buildDenseStage() scene so the
+// canonical release gate actually exercises emitSprite + the paint DRAW_SPRITE
+// split every frame, on BOTH backends buildDenseStage feeds -- Phase B (main-
+// thread, on-thread _frame) and Phase G (real Worker-bound, _offthreadFrame).
+// Small relative to DENSE so it perturbs no existing ratio/behavior, only adds
+// coverage. nodesTotal-based assertions below are widened by this exact count
+// rather than dropped.
+const SPRITE_COUNT = 8;
 const DT = 1 / 60;
 
 // Finalization residual ceiling for the Phase A stage witness. A cleanly dropped
@@ -158,9 +166,11 @@ function makeCtx() {
 }
 
 // Build a dense stage filled to `count` box nodes scattered across the frustum,
-// so projection/cull/sort/paint all do real work every frame. Returns the stage.
-function buildDenseStage(count) {
-  const stage = createStage(makeCtx(), { maxNodes: count, width: 800, height: 600 });
+// so projection/cull/sort/paint all do real work every frame, PLUS `sprites`
+// billboard markers (D8) scattered in front of the camera so emitSprite + the
+// paint DRAW_SPRITE split run every frame too. Returns the stage.
+function buildDenseStage(count, sprites = SPRITE_COUNT) {
+  const stage = createStage(makeCtx(), { maxNodes: count + sprites, width: 800, height: 600 });
   const gid = stage.geometry(geometry.box(1, 1, 1));
   const mid = stage.material(material({ r: 200, g: 120, b: 90 }));
   const side = Math.ceil(Math.cbrt(count));
@@ -170,6 +180,17 @@ function buildDenseStage(count) {
       x: (gx - side / 2) * 1.6,
       y: (gy - side / 2) * 1.6,
       z: (gz - side / 2) * 1.6,
+    });
+  }
+  // D8 "Sprites": a handful of screen-sized billboard markers, driven every
+  // frame like every other node here -- the canonical zero-GC gate must prove
+  // emitSprite + the DRAW_SPRITE paint split cost 0 B/op, not just the real-
+  // face path. Placed close to the default camera (radius ~6, looking at the
+  // origin) so they land in-frustum and actually draw.
+  for (let i = 0; i < sprites; i++) {
+    stage.addNode(gid, mid, {
+      x: (i - sprites / 2) * 0.8, y: 2.5, z: 0,
+      billboard: true, spriteW: 18, spriteH: 18,
     });
   }
   return stage;
@@ -264,28 +285,34 @@ function phaseB() {
   // exercises the transform lane; steady-state frames re-run project/sort/paint.
   stage.frame(DT);
   if (stage._drawCount <= 0) die('phaseB: dense stage produced an empty draw list');
-  if (stage.stats.nodesTotal !== DENSE) die('phaseB: nodesTotal=' + stage.stats.nodesTotal + ' != ' + DENSE);
+  // Widened by SPRITE_COUNT (D8): buildDenseStage now also seeds billboard
+  // markers, driven every frame like every other node -- the exact-count
+  // assertion is widened to include them rather than dropping the check.
+  if (stage.stats.nodesTotal !== DENSE + SPRITE_COUNT) die('phaseB: nodesTotal=' + stage.stats.nodesTotal + ' != ' + (DENSE + SPRITE_COUNT));
+  if (stage.stats.spritesDrawn !== SPRITE_COUNT) die('phaseB: spritesDrawn=' + stage.stats.spritesDrawn + ' != ' + SPRITE_COUNT + ' -- the D8 sprite path was not exercised on-thread');
 
   let acc = 0;
   const res = measureOps(function () {
     const s = stage.frame(DT);
-    acc = acc + s.facesDrawn + s.nodesTotal; // read stats so V8 cannot dead-code
+    acc = acc + s.facesDrawn + s.nodesTotal + s.spritesDrawn; // read stats so V8 cannot dead-code
   }, { ops: HOT_FRAMES, warmup: 8, source: 'gc', stabilize: 'deep' });
 
   if (!Number.isFinite(acc) || acc <= 0) die('phaseB: frame loop produced no work (acc=' + acc + ')');
   const report = checkNoGc(res.summary, RULES);
 
   // Independent B/op witness: the same frame op measured for bytes-per-call.
+  // buildDenseStage's billboards make this ALSO the sprite-path 0 B/op proof
+  // (on-thread): emitSprite + the paint DRAW_SPRITE split run every call here.
   const stage2 = buildDenseStage(DENSE);
   stage2.frame(DT);
   let acc2 = 0;
   const alloc = measureAllocs(function () {
     const s = stage2.frame(DT);
-    acc2 = acc2 + s.facesDrawn;
+    acc2 = acc2 + s.facesDrawn + s.spritesDrawn;
   }, { iterations: 4096, warmup: 16 });
   if (!Number.isFinite(acc2)) die('phaseB: alloc probe produced non-finite acc');
 
-  return { report, summary: res.summary, bytesPerCall: alloc.bytesPerCall };
+  return { report, summary: res.summary, bytesPerCall: alloc.bytesPerCall, spritesDrawn: stage.stats.spritesDrawn };
 }
 
 // --- Phase C: control -- the gate must catch a real hot-path allocation ------
@@ -715,14 +742,18 @@ function phaseG_bodyAlloc() {
   loop.frame(DT);   // frame 1: topo sync + bootstrap send -> loopback primes + rebinds
   loop.frame(DT);   // frame 2: project + paint + send (primed, home)
   if (loop.stats.offthreadStalls !== 1) die('phaseG: loopback bootstrap stall count != 1 (got ' + loop.stats.offthreadStalls + ')');
+  // D8: the off-thread frame BODY (_offthreadFrame) must ALSO have run emitSprite --
+  // this is the off-thread mirror of phaseB's on-thread spritesDrawn proof.
+  if (loop.stats.spritesDrawn !== SPRITE_COUNT) die('phaseG: loopback (off-thread body) spritesDrawn=' + loop.stats.spritesDrawn + ' != ' + SPRITE_COUNT + ' -- the D8 sprite path was not exercised off-thread');
   lpLoopback = false;   // stop rebinding -> exclude the return-leg allocation from the probe
   let accL = 0;
   const bodyAlloc = measureAllocs(function () {
     const s = loop.frame(DT);
-    accL = accL + s.facesDrawn + s.nodesTotal;
+    accL = accL + s.facesDrawn + s.nodesTotal + s.spritesDrawn;
   }, { iterations: 4096, warmup: 16 });
   if (!Number.isFinite(accL) || accL <= 0) die('phaseG: loopback body produced no work (acc=' + accL + ')');
   if (loop.stats.offthreadStalls !== 1) die('phaseG: loopback body stalled during measurement (lanes should stay home)');
+  if (loop.stats.spritesDrawn !== SPRITE_COUNT) die('phaseG: loopback body spritesDrawn dropped to ' + loop.stats.spritesDrawn + ' during the measured alloc window');
   return bodyAlloc.bytesPerCall;
 }
 
@@ -747,24 +778,32 @@ async function phaseG() {
   if (stage._drawCount <= 0) die('phaseG: worker-backed stage produced an empty draw list');
   // Exactly one bootstrap stall (Blocker 2), and by now primed with topo synced.
   if (stage.stats.offthreadStalls !== 1) die('phaseG: warm stalls != 1 (got ' + stage.stats.offthreadStalls + ')');
+  // D8: proves emitSprite + the paint DRAW_SPRITE split actually ran on the REAL
+  // bound-Worker path (not just the loopback body probe above) BEFORE the measured
+  // window even starts -- the reviewer's exact concern.
+  if (stage.stats.spritesDrawn !== SPRITE_COUNT) die('phaseG: worker-bound warm spritesDrawn=' + stage.stats.spritesDrawn + ' != ' + SPRITE_COUNT + ' -- the D8 sprite path was not exercised on the real bound Worker');
 
   // Direct GcProfiler window (measureOpsAsync cannot deep-settle, and its end-of-
   // window settle gc() would itself count as major). Clean baseline BEFORE start(),
   // NO forced gc inside -> the major count is only SPONTANEOUS collections.
   globalThis.gc(); globalThis.gc();
   const sendsBefore = sends, returnsBefore = returns, stallsBefore = stage.stats.offthreadStalls;
-  let accW = 0, frameCount = 0;
+  let accW = 0, frameCount = 0, spritesSeenMin = Infinity;
   const gc = new GcProfiler().start();
   for (let i = 0; i < HOT_FRAMES; i++) {
     await roundTrip();
     frameCount++;
-    accW = accW + stage.stats.facesDrawn;
+    accW = accW + stage.stats.facesDrawn + stage.stats.spritesDrawn;
+    if (stage.stats.spritesDrawn < spritesSeenMin) spritesSeenMin = stage.stats.spritesDrawn;
     if ((i & 8191) === 0) gc.sampleHeap(performance.now(), process.memoryUsage().heapUsed);
   }
   await new Promise((r) => setTimeout(r, 50));   // let async GC entries land before summary
   const summary = gc.summary();
   gc.stop();
   if (!Number.isFinite(accW) || accW <= 0) die('phaseG: worker frame loop produced no work (acc=' + accW + ')');
+  // D8: the sprite path must run on EVERY frame of the measured window, not just
+  // the warm-up -- spritesSeenMin is the floor observed across all HOT_FRAMES.
+  if (spritesSeenMin !== SPRITE_COUNT) die('phaseG: worker-bound spritesDrawn dropped to ' + spritesSeenMin + ' (!= ' + SPRITE_COUNT + ') during the ' + HOT_FRAMES + '-frame measured window');
 
   // EXACTLY one per-frame postMessage per direction: structure is stable in-window
   // (topo already synced during warm), so no 't' messages here -- only 'f' round-trips.
@@ -791,6 +830,7 @@ async function phaseG() {
     bodyBytesPerCall,
     frames: frameCount, sends: sentInWindow, returns: retInWindow,
     parityDraws,
+    spritesDrawn: spritesSeenMin,
   };
 }
 
@@ -818,9 +858,13 @@ async function main() {
   const retentionOk = a.activeCount === 0 && a.nodesCount === 0 &&
     a.trackerSize <= a.residualCeiling && a.findings === 0 &&
     e.residual <= e.RES_E && e.findings === 0;
+  // D8: the sprite path must have been exercised at the documented count on
+  // BOTH backends -- on-thread (phaseB) and the real bound Worker across the
+  // WHOLE measured window (gp.spritesDrawn is the per-frame minimum seen).
+  const spritesOk = b.spritesDrawn === SPRITE_COUNT && gp.spritesDrawn === SPRITE_COUNT;
   const budgetOk = b.report.ok && b.bytesPerCall === 0 && d.report.ok && d.bytesPerCall === 0 &&
     e.report.ok && e.bytesPerCall === 0 && f.report.ok && f.bytesPerCall === 0 &&
-    gp.report.ok && gp.bodyBytesPerCall === 0;
+    gp.report.ok && gp.bodyBytesPerCall === 0 && spritesOk;
   const controlOk = c.caught;
 
   const g = b.summary.gc;
@@ -831,7 +875,8 @@ async function main() {
     ' | gc major=' + g.major + ' minor=' + g.minor + ' maxMs=' + g.maxMs.toFixed(2) +
     ' | alloc=' + b.bytesPerCall + ' B/op pick=' + e.bytesPerCall + ' B/op layers=' + f.bytesPerCall + ' B/op shadowFaces=' + f.shadowFaces +
     ' | worker body=' + gp.bodyBytesPerCall + ' B/op parity=' + gp.parityDraws + ' frames=' + gp.frames + ' sends=' + gp.sends + '/' + gp.returns +
-    ' major=' + wg.major + ' maxMs=' + wg.maxMs.toFixed(2) + '\n');
+    ' major=' + wg.major + ' maxMs=' + wg.maxMs.toFixed(2) +
+    ' | sprites on-thread=' + b.spritesDrawn + '/' + SPRITE_COUNT + ' worker-min=' + gp.spritesDrawn + '/' + SPRITE_COUNT + '\n');
 
   if (retentionOk && budgetOk && controlOk) {
     process.stdout.write('ok\n');
@@ -850,6 +895,7 @@ async function main() {
       ' maxMs=' + g.maxMs.toFixed(3) + ' bytesPerCall=' + b.bytesPerCall +
       ' | nodeBox verdict=' + d.report.verdict + ' bytesPerCall=' + d.bytesPerCall +
       ' culled=' + d.culled +
+      ' | spritesOk=' + spritesOk + ' on-thread=' + b.spritesDrawn + '/' + SPRITE_COUNT + ' worker-min=' + gp.spritesDrawn + '/' + SPRITE_COUNT +
       ' (rules ' + JSON.stringify(RULES) + ')\n');
     for (const v of b.report.violations) {
       process.stderr.write('  violation phaseB ' + v.metric + ' limit=' + v.limit + ' actual=' + v.actual + '\n');

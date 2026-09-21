@@ -37,6 +37,7 @@ The render loop (transform → project → cull → radix sort → paint) produc
 - **Arena-backed nodes.** Built on [`@zakkster/lite-arena`](https://www.npmjs.com/package/@zakkster/lite-arena): generational handles (a stale handle after `remove` invalidates instead of aliasing a recycled slot), SoA sparse-set storage, swap-and-pop compaction that keeps the transform pass dense and cache-warm.
 - **One packed sort key, three jobs.** `key = (layer << 26) | quantize26(viewZ + depthBias)`. A per-node `depthBias` is the manual escape hatch for popping on interpenetrating meshes; a `layer` lane forces ordering outright (HUD props always over scenery). Same radix passes, zero extra cost.
 - **Seven primitives + custom meshes.** Box, plane, sphere, cylinder, cone, polyline, `heightfield` (grid-surface relief), and `custom(verts, faces)` — quads and n-gons are first-class (a box is 6 quad faces, not 12 tris). Face normals precomputed with Newell's method.
+- **Screen-space sprites (billboards).** A node marked `billboard` draws one flat camera-facing quad instead of its geometry -- and its `spriteW`/`spriteH` are in SCREEN PIXELS, so a marker or HUD label holds a constant on-screen size at any camera distance (world-space `scale` shrinks with perspective; a sprite does not). Sorted, layered, and pickable exactly like a face. Zero added per-frame cost when no node is a billboard.
 - **Flat shading without string churn.** Each material pre-bakes a K-step hex ramp at creation (K capped at 256 — the shade lane is a `Uint8Array`, so a longer ramp throws rather than wrapping). Shading is lit from the node's **world** matrix (the same transform the face is drawn from, so a child of a rotated/scaled parent is lit correctly), computed once per node during collect and baked into a per-draw shade lane; the paint loop is a single `material.lut[shade]` read — no per-face normal math, no `rgb(...)` built in the loop.
 - **Hybrid precision.** `Float32Array` for static geometry stores (read-only at project time, memory-dense); `Float64Array` for frame arenas and math registers, so screen coordinates never silently up-cast before `moveTo`/`lineTo`.
 - **Real runtime dependencies.** [`lite-arena`](https://www.npmjs.com/package/@zakkster/lite-arena) · [`lite-fastbit32`](https://www.npmjs.com/package/@zakkster/lite-fastbit32) (flag namespace) · [`lite-aabb`](https://www.npmjs.com/package/@zakkster/lite-aabb) (per-face viewport cull). Optional cold-path peers: `lite-signal` (DI bindings), `lite-raf`, `lite-clock`, `lite-sprite-cache`.
@@ -170,6 +171,46 @@ A parent handle that has been removed (its slot recycled) is resolved
 generationally, not by hand: the orphaned child reparents to ROOT and bumps
 `stats.nodesOrphaned` rather than silently inheriting a stranger's world matrix.
 A parent cycle throws from the cold rebuild, naming both nodes.
+
+#### Screen-space sprites (billboards)
+
+A node marked `billboard` does not draw its geometry faces: it emits one flat
+camera-facing screen-aligned quad, centered on the node's projected position and
+flat-filled by its material's fully-lit color (a camera-facing quad has no
+meaningful world normal, so a sprite reads at its designed color, not
+`dot(normal, light)`). No textures -- the fill is a solid quad.
+
+The headline is `spriteW`/`spriteH` in **screen pixels**: a sprite holds a
+constant on-screen size at any camera distance. World-space `scale` shrinks with
+perspective; a screen-sized marker, label, or HUD pin does not. This is why the
+feature takes a major (`LANE_VERSION` 1 -> 2): a constant pixel size needs new
+per-node data that the existing world-space pose lanes cannot express.
+
+```js
+const marker = stage.addNode(box, mat, {
+  x: 0, y: 1.5, z: 0, billboard: true, spriteW: 24, spriteH: 24,
+});
+stage.setSpriteSize(marker, 32, 16);   // screen px (w, h); COLD, fail-closed
+
+// Orbit / dolly the camera as far as you like -- the marker stays 32 x 16 px on
+// screen while a normal mesh at the same position shrinks with distance.
+stage.camera.radius = 40; updateCamera(stage.camera);
+const s = stage.frame(16);             // s.spritesDrawn counts painted quads
+```
+
+`geomId` is still required by `addNode` but is unused for a billboard (its faces
+never draw); `setBillboard(h, true)` marks an existing node the same way. Default
+size is `16 x 16` px. Fail-closed: `setSpriteSize` and the `{ spriteW, spriteH }`
+init throw a `lite-depth:` colon-form error naming the arg on a dead handle or a
+non-finite / `<= 0` size (`null`/`NaN` is not zero); a billboard whose center is
+behind the near plane or non-finite emits nothing, never a phantom quad.
+
+A sprite sorts via the frozen packed key at its center `viewZ + depthBias`, so it
+obeys layers and depth ordering against real faces; its screen quad populates the
+per-node screen-box lane, so `pick` / `nearest` / `pickSet` resolve it under the
+same lane requirement as faces (a bound spatial index or `dirtyRect`). The
+`spriteW`/`spriteH` lanes are never in the Worker transfer set, so an off-thread
+transform round trip produces identical sprite output.
 
 ### Lifecycle (cold path)
 

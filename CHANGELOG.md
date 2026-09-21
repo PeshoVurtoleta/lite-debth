@@ -4,6 +4,86 @@ All notable changes to `@zakkster/lite-depth` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] - 2026-09-17
+
+Roadmap D8 "Sprites": the billboard draw path. A node marked `billboard` no
+longer draws its geometry faces -- it emits ONE flat camera-facing
+screen-aligned quad, centered on the node's projected position and flat-filled by
+its material's fully-lit color. The capability that earns the major is
+**screen-space sizing**: `spriteW`/`spriteH` are in SCREEN PIXELS, so a sprite
+holds a constant on-screen size regardless of camera distance -- unlike
+world-space `scale`, which shrinks with perspective. That constant-pixel size
+needs new per-node data, and a new per-node lane is a `LANE_VERSION` change by
+LANES.md policy, so the frozen binary contract is re-cut (`LANE_VERSION` 1 -> 2)
+and a second major is taken. The frame body stays byte-identical to 2.1.0 when no
+node is a billboard.
+
+### Added
+
+- **`stage.setSpriteSize(h, w, h)`** -- set a billboard's flat camera-facing quad
+  size in SCREEN PIXELS. COLD (one lane write per call), fail-closed: a dead or
+  recycled handle, or a non-finite / `<= 0` `w` or `h`, throws a `lite-depth:`
+  colon-form error naming the arg (`null`/`NaN` is not zero).
+- **`addNode(geomId, matId, { billboard, spriteW, spriteH })`** -- init the
+  billboard bit and the screen-px size at creation, through the same fail-closed
+  door as `setSpriteSize`. Default size is **16 x 16 px** when `billboard` is set
+  without an explicit size. `geomId` is still required by the signature but is
+  unused for a billboard (its geometry faces are never drawn); `setBillboard(h,
+  true)` remains the other way to mark an existing node.
+- **`stats.spritesDrawn`** -- PER-FRAME (reset each `frame()` like `facesDrawn`
+  and `shadowFacesDrawn`): sprite quads painted this frame. A billboard is counted
+  here, never double-counted in `facesDrawn`.
+- **Two per-node lanes `spriteW` / `spriteH`** (`Float32Array`, the sprite's full
+  width/height in screen px). Like `matEff`, they are NON-MEMBERS of the D6 Worker
+  transfer set -- consumed on the main thread in the sprite emit, never in the
+  off-thread compose -- so the 23-key transfer set is UNCHANGED and Worker parity
+  holds (the sprite output is identical on-thread and off-thread).
+- **`DRAW_SPRITE` cold draw sentinel** (`0xFFFFFFFC`), ordered directly below
+  `DRAW_SHADOW` so a single `fi >= DRAW_SPRITE` compare routes all four cold entry
+  kinds out of the fill fast path -- the same one-compare cost as the 2.1.0
+  `fi >= DRAW_SHADOW` split, and the fully-front real-face path stays
+  byte-identical.
+
+### Changed
+
+- **A billboard's geometry faces are NOT drawn.** The `BILLBOARD` flag bit routes
+  the node out of the per-face loop and into the sprite emit (one masked test
+  inserted before the face loop, mirrored in both the on-thread and off-thread
+  frame bodies), so a billboard emits exactly one `DRAW_SPRITE` entry and zero
+  face entries.
+- **Sorting** keys a sprite via the frozen `packKey` at the node center's
+  `viewZ + bias` (no key-format change): a billboard obeys layer ordering and
+  depth ordering against real faces identically to a same-centroid mesh face. The
+  screen quad `[cx +/- spriteW/2, cy +/- spriteH/2]` does NOT scale with depth.
+- **Picking** resolves sprites: a billboard's screen quad populates its per-node
+  screen-box lane, so `pick`/`nearest`/`pickSet` return sprites (the label /
+  marker / HUD use case), under the same fail-closed lane requirement as faces (a
+  bound spatial index OR `dirtyRect`).
+- **Fail-closed emit.** A billboard whose projected center is behind the near
+  plane, or non-finite, is SKIPPED -- it emits nothing, never a phantom quad.
+- **Shade rule (design decision).** A camera-facing quad has no meaningful world
+  normal, so a sprite reads at its material's fully-lit LUT step, NOT
+  `dot(normal, light)`.
+
+### BREAKING
+
+- **`LANE_VERSION` 1 -> 2** -- the frozen binary contract is re-cut. LANES.md
+  gains the `spriteW`/`spriteH` lanes (no `W` transfer mark) and the `DRAW_SPRITE`
+  sentinel, and flips the FLAGS freeze row for `BILLBOARD` from RESERVED to
+  CONSUMED (the bit ordinal is UNCHANGED). The 23-key Worker transfer set is
+  UNCHANGED (the sprite lanes stay main-thread). A tool pinned to `LANE_VERSION
+  === 1` must re-read the contract; a v2.x lane-freeze snapshot no longer matches,
+  by design. No public method is removed or renamed; the break is the binary
+  contract version, not the JS surface.
+
+### Fixed
+
+- **`addNode` no longer orphans an arena slot when a fail-closed door throws.**
+  All init validation (`layer`, `spriteW`/`spriteH`, and now `geomId` range) runs
+  BEFORE the node's arena slot is spawned, so a rejected `addNode` (e.g. an
+  out-of-range `layer`) leaves the live-node count unchanged. Present since the
+  2.0.0 layer guard, where a throw ran after the slot was already allocated.
+
 ## [2.1.0] - 2026-09-17
 
 A new cold geometry builder. Purely additive: no hot-path layout changed, so

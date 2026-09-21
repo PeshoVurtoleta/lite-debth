@@ -1,10 +1,16 @@
 # LANES.md -- @zakkster/lite-depth frozen binary contract
 
-`LANE_VERSION = 1` (D7 "Freeze"). This document is the NORMATIVE spec for every
-binary layout `LANE_VERSION` covers. It is on a SEPARATE axis from the semver
-`version` export -- the two never track each other. A change to any layout below
-bumps `LANE_VERSION`; a change to behavior that does not touch these layouts does
-not.
+`LANE_VERSION = 2` (D8 "Sprites"; first frozen at `LANE_VERSION = 1`, D7 "Freeze").
+This document is the NORMATIVE spec for every binary layout `LANE_VERSION` covers.
+It is on a SEPARATE axis from the semver `version` export -- the two never track
+each other. A change to any layout below bumps `LANE_VERSION`; a change to behavior
+that does not touch these layouts does not.
+
+The `LANE_VERSION = 2` cut (D8 "Sprites", `version` 3.0.0) adds the per-node
+`spriteW`/`spriteH` lanes (Table A) and the `DRAW_SPRITE` draw sentinel, and
+CONSUMES the previously RESERVED `BILLBOARD` flag bit (bit ordinal 4 UNCHANGED).
+The 23-key Worker transfer set (Table B) is UNCHANGED -- the sprite lanes are
+main-thread-only, exactly like `matEff`.
 
 ## Scope
 
@@ -14,7 +20,7 @@ not.
 - the FLAGS bit assignment (all 8 bits, by ordinal);
 - the packKey sort-key layout (6 layer bits << 26 | 26 depth bits) AND the
   linear-in-viewZ quantize curve;
-- the frame-arena lane layout + the 3 cold draw sentinels;
+- the frame-arena lane layout + the 4 cold draw sentinels;
 - the D6 Worker wire (Table B): the 23-key transfer set + worldNonUnif.
 
 `LANE_VERSION` does NOT cover (these evolve on their own rules):
@@ -64,8 +70,10 @@ column marks membership in the Worker transfer set (Table B): W = transferred,
 | 27 | flags | Uint32Array | W | lite-fastbit32 flag word (Table C) |
 | 28 | layer | Uint8Array | - | painter layer, 0..63 (fail-closed on write) |
 | 29 | bias | Float64Array | - | depth bias (view-space units, added before quantize) |
+| 30 | spriteW | Float32Array | - | D8: sprite full width in SCREEN PIXELS (billboard quad) |
+| 31 | spriteH | Float32Array | - | D8: sprite full height in SCREEN PIXELS (billboard quad) |
 
-29 lanes total. The 12 world-matrix lanes (m0..m11) are transform OUTPUT the
+31 lanes total. The 12 world-matrix lanes (m0..m11) are transform OUTPUT the
 main-thread transform pass writes each frame (and the Worker writes off-thread);
 they are transferred so the Worker's result comes home.
 
@@ -75,6 +83,15 @@ matEff MUST NOT be transferred: a Worker round trip cannot observe or drop a
 material override. It is per-node persistent cold storage, distinct from the
 per-frame transient `matOverride` draw lane (frame arena). `addNode` seeds it to
 `mat[d]`; `setMaterialOverride` repoints it (or `-1` restores `mat[d]`).
+
+**spriteW / spriteH normative rule (D8).** `spriteW`/`spriteH` (lanes 30, 31) are
+NORMATIVE MEMBERS of the per-node lane set but NORMATIVE NON-MEMBERS of the
+transfer set (Table B), exactly like `matEff`. They hold the billboard quad's full
+width/height in SCREEN PIXELS and are consumed ONLY on the main thread in the
+sprite emit (`emitSprite`), never in the off-thread compose, so a Worker round trip
+cannot observe or drop a sprite size. `addNode` seeds both to `SPRITE_DEFAULT_PX`
+(16) and honors `{ spriteW, spriteH }` init opts; `setSpriteSize(h, w, h)` repoints
+them (both fail-closed on a non-finite / <= 0 size).
 
 ## Table B -- per-frame Worker wire
 
@@ -188,7 +205,7 @@ closed if the peer drifts.
 ### Draw sentinels (cold entry kinds in `drawFace`)
 
 A real face index is tiny, so these top-of-range values can never collide with
-one. Paint discriminates all three cold kinds with a single `fi >= DRAW_SHADOW`
+one. Paint discriminates all FOUR cold kinds with a single `fi >= DRAW_SPRITE`
 compare, then splits inside the cold branch.
 
 | sentinel | value | meaning |
@@ -196,6 +213,7 @@ compare, then splits inside the cold branch.
 | DRAW_STROKE | 0xFFFFFFFF | one whole-polyline entry (stroke geometry) |
 | DRAW_CLIP | 0xFFFFFFFE | one near-plane-clipped polygon (explicit clipXY verts) |
 | DRAW_SHADOW | 0xFFFFFFFD | one flatten-projected ground-shadow polygon (D5) |
+| DRAW_SPRITE | 0xFFFFFFFC | one camera-facing screen-aligned billboard quad (D8, explicit screen verts) |
 
 ## FLAGS freeze table
 
@@ -210,18 +228,21 @@ consuming session (in source, not only here).
 | 1 | PICKABLE | consumed | bit mirrored into the Pickable tag; tag consumed by pickSet |
 | 2 | DIRTY | consumed | recompose gate in the transform pass |
 | 3 | NON_UNIFORM_SCALE | consumed | worldNonUnif taint (Depth.js + DepthWorker.js + Motion.js) |
-| 4 | BILLBOARD | RESERVED | see below |
+| 4 | BILLBOARD | consumed | routes a node out of the per-face loop into the D8 sprite pass (emitSprite); bit mirrored into the Billboard tag |
 | 5 | CAST_SHADOW | consumed | bit mirrored into the ShadowCaster tag; tag consumed by the shadow pass |
 | 6 | DOUBLE_SIDED | consumed | backface-cull override in both collect paths + shadow flatten |
 | 7 | STROKE | consumed | stroke branch in both collect paths + shadow skip |
 
-**BILLBOARD (bit 4) is reserved.** No draw consumer in 2.0.0. The bit, its public
-setter (`setBillboard`), the `addNode({ billboard })` init, and the Billboard
-arena tag are maintained in lockstep so a D8 "Sprites" consumer can walk the set
-in O(members) via `joinN` without a flags-word renumber. Removing it would shift
-CAST_SHADOW/DOUBLE_SIDED/STROKE and force a SECOND major bump when the consumer
-lands -- that cost is rejected. The source declaration carries the dated
-milestone comment (`reserved: D8 Sprites`).
+**BILLBOARD (bit 4) is consumed** as of `LANE_VERSION = 2` / `version` 3.0.0 (D8
+"Sprites"). The D8 sprite pass reads it: a set bit routes the node OUT of the
+per-face loop and into `emitSprite` (a flat camera-facing screen-aligned quad),
+so a billboard's geometry faces are never drawn. The bit, its public setter
+(`setBillboard`), the `addNode({ billboard })` init, and the Billboard arena tag
+remain maintained in lockstep -- unchanged from the reserved era -- so a consumer
+can still walk the set in O(members) via `joinN`. The bit ORDINAL (4) is UNCHANGED
+across the 1 -> 2 cut: consuming a reserved bit does not renumber the flags word,
+so CAST_SHADOW/DOUBLE_SIDED/STROKE keep their ordinals and no second shift is
+incurred (the reason bit 4 was reserved rather than added at D8).
 
 ## Geometry store (informative -- NOT frozen by LANE_VERSION)
 
@@ -239,6 +260,12 @@ packKey bit split or the quantize curve; the FLAGS bit ordinal assignment; a
 frame-arena lane TYPE or a DRAW_* sentinel value. Do NOT bump it for: an additive
 `stats` field, a capacity-option change, a geometry-store field, a node-box layout
 change (that is lite-aabb FORMAT_VERSION's axis), or a `Motion.js` change.
+
+The `LANE_VERSION` 1 -> 2 cut (D8 "Sprites") is an example: it added two per-node
+lanes (`spriteW`/`spriteH`, Table A) AND a new DRAW_* sentinel (`DRAW_SPRITE`) --
+each of those alone mandates the bump. Consuming the already-reserved `BILLBOARD`
+bit did NOT (the ordinal was unchanged), and the transfer set (Table B) did NOT
+change; the lane and sentinel additions are what earned the major.
 
 ## Rejection ledger
 

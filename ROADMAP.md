@@ -113,7 +113,7 @@ hygiene/contract gap.
 | **D-11** | RESOLVED | **Docs-vs-tree drift in the test count.** llms.txt line 163 claimed "9 files: core 01-04, motion 05-09"; the tree actually has 6: `01-math`, `03-pipeline`, `04-zero-gc`, `06-motion-quaternion`, `07-motion-loop-scrub`, `09-motion-zero-gc` (02, 05, 08 never existed -- this row's own earlier "5" also miscounted, omitting 07). Reconciled: llms.txt now states "6 files: core 01/03/04, motion 06/07/09". | `ls test/*.test.js` -> 6 files |
 | **D-12** | S3 | **`aabb2` used at 3 of 22 ops, all in the wrong place.** Only `create`/`set`/`intersects` are used, and `set` + `intersects` fire twice per FACE in the hot body (`Depth.js:534-535`) -- two call boundaries where four inline compares would do, on the finest-grained loop in the package. Meanwhile the coarse node level, where a packed box would reject whole meshes at once, does a scalar radius test only. The dependency is being paid for at the worst granularity. | `Depth.js:520-548` |
 | **D-13** | RESOLVED | **`stats` cannot see the failure modes above.** Added `stats.nodesTotal` (live count) plus reserved always-zero `facesOverflowed` / `nodesInvalid` hooks, set in the cold preamble outside both loops. `stage._order` / `stage._drawCount` are now frozen as read-only getters (observation-only) and pinned by `test/10-stats-drawlist.test.js` -- the contract a test relied on is now written down. | `test/10-stats-drawlist.test.js` |
-| **D-14** | S3 | `PICKABLE`, `BILLBOARD`, `CAST_SHADOW` occupy bits in the frozen `FLAGS` namespace (`Depth.js:34`) and are read by nothing. Bits in a published namespace are a compatibility surface; three of eight are reserved for features not on any dated milestone. | `Depth.js:34-42` |
+| **D-14** | RESOLVED | ~~`PICKABLE`, `BILLBOARD`, `CAST_SHADOW` occupy bits in the frozen `FLAGS` namespace and are read by nothing.~~ `PICKABLE`/`CAST_SHADOW` were consumed in v1.7.0 (D5: pickSet + the ground-shadow pass); `BILLBOARD` was formally RESERVED with public-surface + tag lockstep at the v2.0.0 freeze (D7), then CONSUMED by the D8 sprite pass in v3.0.0 (its bit routes a node out of the per-face loop into `emitSprite`; ordinal unchanged, no new bit added). **All 8 of 8 FLAGS bits are now consumed by code** -- the namespace is no longer a compatibility surface with dead bits. | `test/28-sprites.test.js`; FLAGS full 8/8 |
 | **D-15** | RESOLVED | ~~The cycle guard in `rebuildTopo` treats a parent cycle as a root and continues -- silently.~~ Fixed in v1.3.0: a parent cycle throws an `Error` from `rebuildTopo` (cold) naming both nodes; pinned by `test/11`. | `setParent(a,b); setParent(b,a)` -> throws naming both |
 
 ### The one invariant that catches four of these at once
@@ -329,13 +329,16 @@ D0 --> D1 --> D2 --> D3 --> D4 --> D5 --> D6 --> D7
 - **D2 before D5** -- shadows reuse the shading path; fixing normals after
   building a shadow pass on top of them means measuring the fix twice.
 - **D3 blocks D4 and D5** -- both consume the packed `4*N` node-box buffer.
-- **D7 is the only breaking session** and comes last by construction: it freezes
-  the lane layout and the sort key, and nothing can be frozen while it still
-  moves.
+- **D7 is the freeze session** and comes last of the planned roadmap by
+  construction: it freezes the lane layout and the sort key, and nothing can be
+  frozen while it still moves. D8 "Sprites" (v3.0.0) is a deliberate post-freeze
+  RE-CUT of that contract (`LANE_VERSION` 1 -> 2) -- the freeze is a floor that a
+  new capability may re-cut with a major, not a permanent ceiling.
 
 Breaking vs additive: **D0-D6 are additive** (D1, D2 and D3 change rendered
 output where it was wrong, documented in CHANGELOG under Fixed, not Breaking).
-**D7 is breaking.**
+**D7 is breaking** (the freeze); **D8 (v3.0.0) is breaking** (re-cuts the frozen
+contract to add screen-space sprites).
 
 ### Post-freeze additive work (after the D7 v2.0.0 capstone)
 
@@ -350,7 +353,32 @@ such builder can bump `LANE_VERSION` or touch LANES.md by construction.
   scalar field -> quad mesh with NaN holes, flat-shaded and ground-shadowed like
   any mesh, 0 B/frame. Additive, no LANE bump. The charts relief composition is
   the first consumer; the primitive stands on its own. This ran as a
-  cross-package interrupt **ahead of D8 "Sprites"** (D8 stays queued next).
+  cross-package interrupt **ahead of D8 "Sprites"**.
+
+- **v3.0.0 -- D8 "Sprites" (billboard draw path). SHIPPED (2026-09-17).** The one
+  post-D7 session that DOES re-cut the frozen contract, so it takes a major and
+  bumps `LANE_VERSION` 1 -> 2 (unlike the additive builders above, which cannot
+  touch LANES.md by construction). A node marked `billboard` no longer draws its
+  geometry faces -- the `BILLBOARD` bit routes it out of the per-face loop and into
+  `emitSprite`, which paints ONE flat camera-facing screen-aligned quad centered on
+  the node's projected position, flat-filled at the material's fully-lit LUT step
+  (no textures; a camera-facing quad has no world normal). The capability that
+  earns the major is **screen-space sizing**: `spriteW`/`spriteH` are in SCREEN
+  PIXELS via `setSpriteSize` / the `addNode({ billboard, spriteW, spriteH })` init
+  (default 16 x 16 px), so a marker/label/HUD pin holds a constant on-screen size
+  at any camera distance -- world-space `scale` shrinks with perspective, a sprite
+  does not. That needs new per-node data, hence the `LANE_VERSION` bump. Adds two
+  per-node lanes (`spriteW`/`spriteH`, `Float32Array`) that are NON-MEMBERS of the
+  Worker transfer set (still 23 keys -- sprite lanes stay main-thread, Worker
+  parity holds), the `DRAW_SPRITE` sentinel (`0xFFFFFFFC`, one `fi >= DRAW_SPRITE`
+  compare routes all four cold kinds), and `stats.spritesDrawn` (per-frame).
+  Sprites sort via the frozen packKey at center `viewZ+bias` and are pickable
+  (screen-box lane). Fail-closed: colon-form throws on a dead handle / non-finite /
+  `<= 0` size; a center behind near or non-finite emits nothing. FLAGS D-14 is now
+  fully closed -- all 8/8 bits consumed. **Textured sprites remain the deferred
+  stretch** (a `lite-sprite-cache`-backed quad); world-sized billboards, non-center
+  anchors, and quad rotation are also out of this cut. Frame body byte-identical to
+  v2.1.0 when no node is a billboard; torture `ok`, 0 B/op, major 0.
 
 ---
 
@@ -1483,9 +1511,12 @@ APPROVED
     pointer events, no toFixed / forced reflow in the rAF loop). It is an
     integration showcase and a lite-layout-profiler target -- NOT a replacement
     for `test/torture.mjs`, which stays the headless GC gate.
-  - Billboard draw path itself is already the D7-freeze forcing function (D-14):
-    the Billboard FLAGS bit is either consumed by a camera-facing quad pass at the
-    freeze or removed. Not a separate backlog item -- it lives in D7.
+  - Billboard draw path. SHIPPED as D8 "Sprites" (v3.0.0, 2026-09-17). At the D7
+    freeze the Billboard FLAGS bit was RESERVED (public surface + tag lockstep
+    kept) rather than removed; D8 then CONSUMED it with a flat camera-facing
+    screen-aligned quad pass (`emitSprite`), earning a major on screen-space pixel
+    sizing (`LANE_VERSION` 1 -> 2). Closes D-14. Textured sprites remain a deferred
+    stretch (see REJECTED / affine-textured quads).
 
 REJECTED, in writing (rejection ledger)
   - Runtime warnings when `facesOverflowed` / clip budget is hit. A per-frame
