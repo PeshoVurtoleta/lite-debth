@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<!--
+  DEPTH // SANTORINI -- a zdog head-to-head, rebuilt zero-GC.
+  Scene AFTER the "santorini" demo from metafizzy/zdog-demos (MIT (c) Metafizzy).
+  Geometry REIMPLEMENTED from lite-depth primitives (boxes + hemisphere domes +
+  plane sea + dashed railings); NO zdog code or assets are used. Chosen because it
+  is SOLID geometry -- lite-depth's flat-shaded wheelhouse, not zdog's rounded
+  strokes -- and it showcases the v3.1.0 additions: hemisphere/rim shade modes and
+  planar/blob ground shadows.
+-->
+<html lang="en" data-theme="scope">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>lite-depth - santorini - the zdog scene, zero-GC</title>
+    <style>
+        :root {
+            --bg: #071019;
+            --bg: oklch(0.16 0.03 235);
+            --panel: #0b1620;
+            --panel: oklch(0.21 0.03 235);
+            --line: #1b2b38;
+            --line: oklch(0.30 0.03 235);
+            --ink: #cdd9e0;
+            --ink: oklch(0.86 0.02 235);
+            --dim: #6a8494;
+            --dim: oklch(0.62 0.03 235);
+            --sea: #4aa3d6;
+            --sea: oklch(0.70 0.11 235);
+            --dome: #5fd0e3;
+            --dome: oklch(0.82 0.10 210);
+            --radius: 0.375rem;
+            --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: var(--bg);
+            color: var(--ink);
+            font: 0.8125rem/1.55 var(--mono);
+            min-height: 100dvh;
+            padding: 1rem;
+        }
+        .shell { max-width: 72rem; margin: 0 auto; }
+
+        header {
+            display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap;
+            padding-bottom: 0.75rem; border-bottom: 1px solid var(--line);
+        }
+        h1 { font-size: 1rem; font-weight: 600; letter-spacing: -0.01em; }
+        h1 b { color: var(--dome); }
+        .tag { color: var(--dim); }
+
+        .stage-wrap {
+            position: relative; margin-top: 0.75rem;
+            border: 1px solid var(--line); border-radius: var(--radius);
+            overflow: hidden;
+            background: linear-gradient(180deg, oklch(0.32 0.05 240) 0%, oklch(0.55 0.09 235) 58%, oklch(0.68 0.11 235) 100%);
+            aspect-ratio: 16 / 10; touch-action: none; cursor: grab;
+        }
+        .stage-wrap:active { cursor: grabbing; }
+        canvas { display: block; width: 100%; height: 100%; }
+
+        .controls {
+            display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;
+            margin-top: 0.75rem;
+        }
+        button {
+            font: inherit; color: var(--ink); background: var(--panel);
+            border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 0.35rem 0.7rem; cursor: pointer;
+        }
+        button[aria-pressed="true"] { border-color: var(--dome); color: var(--dome); }
+        @media (hover: hover) { button:hover { border-color: var(--dim); } }
+        .sep { flex: 1 1 auto; }
+
+        .hud {
+            display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+            gap: 0.5rem; margin-top: 0.75rem;
+        }
+        .cell {
+            border: 1px solid var(--line); border-radius: var(--radius);
+            padding: 0.45rem 0.6rem; background: var(--panel);
+        }
+        .cell .k { color: var(--dim); font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.04em; }
+        .cell .v { color: var(--ink); font-variant-numeric: tabular-nums; }
+        .badge { color: var(--dome); }
+        p.note { margin-top: 0.75rem; color: var(--dim); max-width: 62rem; }
+        p.credit { margin-top: 0.5rem; color: var(--dim); font-size: 0.75rem; }
+        code { color: var(--sea); }
+        a { color: var(--dim); }
+    </style>
+</head>
+<body>
+<div class="shell">
+    <header>
+        <h1>depth // <b>santorini</b></h1>
+        <span class="tag">the zdog scene, flat-shaded and 0 B/frame</span>
+    </header>
+
+    <div class="stage-wrap" id="stage-wrap">
+        <canvas id="stage"></canvas>
+    </div>
+
+    <div class="controls">
+        <button id="btn-auto" aria-pressed="true">auto-orbit</button>
+        <button id="btn-shade">shade: hemisphere</button>
+        <button id="btn-shadow" aria-pressed="true">shadows: on</button>
+        <button id="btn-mode">shadow: planar</button>
+        <span class="sep"></span>
+        <span class="badge" id="badge">frame body: 0 B/frame | 0 major GC</span>
+    </div>
+
+    <div class="hud">
+        <div class="cell"><div class="k">fps</div><div class="v" id="h-fps">-</div></div>
+        <div class="cell"><div class="k">frame ms</div><div class="v" id="h-ms">-</div></div>
+        <div class="cell"><div class="k">faces drawn</div><div class="v" id="h-fd">-</div></div>
+        <div class="cell"><div class="k">shadow faces</div><div class="v" id="h-sf">-</div></div>
+        <div class="cell"><div class="k">shade mode</div><div class="v" id="h-shade">hemisphere</div></div>
+        <div class="cell"><div class="k">nodes</div><div class="v" id="h-nodes">-</div></div>
+    </div>
+
+    <p class="note">
+        White cubic houses + blue domes on a terrace over the Aegean, built entirely
+        from <code>geometry.box</code> / <code>geometry.sphere</code> /
+        <code>geometry.plane</code> + a dashed <code>geometry.polyline</code> railing.
+        The <b>shade</b> button cycles <code>plain -> hemisphere -> rim</code> (v3.1.0
+        material modes: hemisphere gives the walls a sky/ground gradient by world
+        normal; rim lights the silhouette). The <b>shadow</b> buttons toggle the pass
+        on/off and switch <code>setShadowMode(0 planar | 1 blob)</code> -- planar
+        flattens each caster's faces onto the sea, blob drops one 12-gon per caster.
+        All additive: <code>LANE_VERSION</code> stays 2. Drag to orbit, wheel to zoom.
+        Add <code>#profile</code> for the dev forced-reflow gate.
+    </p>
+    <p class="credit">
+        Scene after the <b>santorini</b> demo from
+        <a href="https://github.com/metafizzy/zdog-demos" rel="noopener">metafizzy/zdog-demos</a>
+        (MIT). Geometry reimplemented for lite-depth; no zdog code or assets used.
+    </p>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "@zakkster/lite-depth": "../Depth.js",
+    "@zakkster/lite-arena": "https://esm.sh/@zakkster/lite-arena@1.9",
+    "@zakkster/lite-fastbit32": "https://esm.sh/@zakkster/lite-fastbit32@1.2",
+    "@zakkster/lite-aabb": "https://esm.sh/@zakkster/lite-aabb@2",
+    "@zakkster/lite-layout-profiler": "https://esm.sh/@zakkster/lite-layout-profiler@1"
+  }
+}
+</script>
+
+<script type="module">
+    import { createStage, geometry, material, updateCamera, version, LANE_VERSION } from '@zakkster/lite-depth';
+
+    /* ---- cached DOM refs (every lookup at init; none in a handler or loop) ---- */
+    const $wrap = document.getElementById('stage-wrap');
+    const $stage = document.getElementById('stage');
+    const $badge = document.getElementById('badge');
+    const $fps = document.getElementById('h-fps'), $ms = document.getElementById('h-ms');
+    const $fd = document.getElementById('h-fd'), $sf = document.getElementById('h-sf');
+    const $shade = document.getElementById('h-shade'), $nodes = document.getElementById('h-nodes');
+    const $btnAuto = document.getElementById('btn-auto');
+    const $btnShade = document.getElementById('btn-shade');
+    const $btnShadow = document.getElementById('btn-shadow');
+    const $btnMode = document.getElementById('btn-mode');
+
+    /* ---- throttled textContent write (touches the DOM only on change) ---- */
+    const hud = ($el, val) => { if ($el._v !== val) { $el._v = val; $el.textContent = val; } };
+    const f2 = (x) => (Math.round(x * 100) / 100).toFixed(2);
+
+    const stage = createStage($stage.getContext('2d'), {
+        width: 960, height: 600, dpr: 1,
+        maxNodes: 128, maxVerts: 24000, maxDrawFaces: 14000, maxClipVerts: 12000,
+        camera: { radius: 30, theta: 0.75, phi: 0.92, near: 0.4, far: 260, fov: 0.92, targetY: 1.6 }
+    });
+    const cam = stage.camera;
+    // Aegean sun from the upper-front-left (normalized by the engine).
+    stage.light[0] = -0.55; stage.light[1] = -0.72; stage.light[2] = -0.42;
+
+    /* ---- geometry (registered once) ---- */
+    const gDome = stage.geometry(geometry.sphere(0.6, 12, 7));
+    const gSea = stage.geometry(geometry.plane(120, 120));
+    // per-size box geometries (cold cache) so buildings are UNIT nodes -> a parented
+    // child's local offset is exact (parent scale is 1) and no non-uniform scale
+    // distorts it. Registering ~40 tiny box geoms at init is cold and cheap.
+    const boxGeoms = new Map();
+    const boxGeom = (w, h, d) => { const k = w + '|' + h + '|' + d; let g = boxGeoms.get(k); if (g === undefined) { g = stage.geometry(geometry.box(w, h, d)); boxGeoms.set(k, g); } return g; };
+
+    /* ---- materials: three shade-mode variants per surface so the toggle is a cold
+       setMaterialOverride swap (same colour, differing mode only) ---- */
+    const WALL = [235, 232, 224], DOME = [58, 120, 205], CLIFF = [150, 120, 88];
+    const mk = (rgb, mode, amb, steps) => stage.material(material({ r: rgb[0], g: rgb[1], b: rgb[2], ambient: amb, steps: steps, mode: mode }));
+    const wallMats = [mk(WALL, 0, 0.42, 40), mk(WALL, 1, 0.34, 40), mk(WALL, 2, 0.42, 40)];
+    const domeMats = [mk(DOME, 0, 0.38, 40), mk(DOME, 1, 0.30, 40), mk(DOME, 2, 0.38, 40)];
+    const cliffMats = [mk(CLIFF, 0, 0.40, 30), mk(CLIFF, 1, 0.34, 30), mk(CLIFF, 2, 0.40, 30)];
+    const seaMat = stage.material(material({ r: 40, g: 120, b: 178, ambient: 0.55, steps: 24, mode: 1, up: [0, 1, 0] }));
+    const shadowMat = stage.material(material({ r: 12, g: 26, b: 40, ambient: 0.85, steps: 6 }));
+    // dashed railing: no fill, dashed stroke (v3.1.0 baked dash)
+    const railMat = stage.material(material({ r: 0, g: 0, b: 0, fill: false, stroke: '#20323f', lineWidth: 2, dash: [6, 4] }));
+
+    /* ---- sea (the shadow-catching plane at y=0) ---- */
+    stage.addNode(gSea, seaMat, { x: 0, y: 0, z: 0, layer: 0 });
+
+    /* ---- the town: white cubic houses on stepped terraces, some blue-domed.
+       Built ONCE at init (cold; allocation here is fine). Handles kept for the
+       shade toggle. Casters tagged so both shadow modes have something to drop. ---- */
+    const build = [], dome = [];
+    let nBuild = 0, nDome = 0;
+    // deterministic pseudo-layout (no RNG in any loop that matters; this is cold)
+    const ROWS = 4, COLS = 5;
+    for (let r = 0; r < ROWS; r++) {
+        const tz = (r - (ROWS - 1) / 2) * 4.2;
+        const terrace = 0.4 + r * 0.9;                 // terraces step UP toward the back
+        for (let c = 0; c < COLS; c++) {
+            const jitter = ((r * 7 + c * 13) % 5) * 0.18;
+            const tx = (c - (COLS - 1) / 2) * 4.0 + ((r & 1) ? 1.2 : -0.6);
+            const w = 2.0 + ((r + c) % 3) * 0.5;
+            const h = 1.6 + ((r * 3 + c) % 4) * 0.7;
+            const d = 2.0 + ((c + 1) % 3) * 0.5;
+            const by = terrace + h / 2;
+            // UNIT node (size baked into the geometry) -> a clean parent frame
+            const hb = stage.addNode(boxGeom(w, h, d), wallMats[0], { x: tx, y: by, z: tz + jitter, layer: 1, castShadow: true });
+            build[nBuild++] = hb;
+            // a parented annex (hierarchy on screen): parent scale is 1, so these are
+            // EXACT local offsets from the house centre -- no fly-off, no distortion.
+            if ((r + c) % 4 === 0) {
+                const ha = stage.addNode(boxGeom(1.1, 1.1, 1.1), wallMats[0], { x: w * 0.5, y: -h * 0.5 + 0.55, z: d * 0.2, parent: hb, layer: 1, castShadow: true });
+                build[nBuild++] = ha;
+            }
+            // a blue dome sitting on the roof (parented; UNIFORM scale = no distortion)
+            if ((r * COLS + c) % 3 === 1) {
+                const ds = Math.min(w, d) * 0.62;
+                const hd = stage.addNode(gDome, domeMats[0], { x: 0, y: h * 0.5, z: 0, parent: hb, layer: 2, castShadow: true });
+                stage.setScale(hd, ds, ds, ds);
+                dome[nDome++] = hd;
+            }
+        }
+    }
+
+    /* ---- a cliff shelf under the town (tan boxes) ---- */
+    for (let r = 0; r < ROWS; r++) {
+        const tz = (r - (ROWS - 1) / 2) * 4.2;
+        const terrace = 0.4 + r * 0.9;
+        const hc = stage.addNode(boxGeom(COLS * 4.4, terrace + 0.2, 3.4), cliffMats[0], { x: 0, y: terrace / 2, z: tz, layer: 0, castShadow: false });
+        build[nBuild++] = hc;   // cliff also follows the shade toggle (walls+cliff share it)
+    }
+
+    /* ---- dashed railings along two terrace fronts ---- */
+    const railZ = -((ROWS - 1) / 2) * 4.2 - 2.0;
+    for (let k = 0; k < 2; k++) {
+        const y = 0.4 + k * 1.8 + 0.1;
+        const pts = new Float32Array([ -10, y, railZ + k * 4.2,  10, y, railZ + k * 4.2 ]);
+        const gRail = stage.geometry(geometry.polyline(pts));
+        stage.addNode(gRail, railMat, { x: 0, y: 0, z: 0, layer: 3 });
+    }
+
+    /* ---- controls (cold path) ---- */
+    let auto = true;
+    let shadeMode = 1;                 // start on hemisphere (shows the feature)
+    let shadowsOn = true, blob = 0;    // 0 planar / 1 blob
+    const shadeName = ['plain', 'hemisphere', 'rim'];
+
+    function applyShade() {
+        const wm = shadeMode === 0 ? -1 : wallMats[shadeMode];
+        const dm = shadeMode === 0 ? -1 : domeMats[shadeMode];
+        const cm = shadeMode === 0 ? -1 : cliffMats[shadeMode];
+        for (let i = 0; i < nBuild; i++) stage.setMaterialOverride(build[i], wm);
+        for (let i = 0; i < nDome; i++) stage.setMaterialOverride(dome[i], dm);
+        // cliff shelves are the last ROWS entries of build[]; they share wm -- but a
+        // cliff should read as cliff, so re-apply its own tan mode explicitly:
+        for (let i = nBuild - ROWS; i < nBuild; i++) stage.setMaterialOverride(build[i], cm);
+        hud($shade, shadeName[shadeMode]);
+        $btnShade.textContent = 'shade: ' + shadeName[shadeMode];
+    }
+    stage.setShadowMaterial(shadowMat);
+    stage.setShadowMode(0);
+    applyShade();
+
+    $btnAuto.addEventListener('click', () => { auto = !auto; $btnAuto.setAttribute('aria-pressed', auto); });
+    $btnShade.addEventListener('click', () => { shadeMode = (shadeMode + 1) % 3; applyShade(); });
+    $btnShadow.addEventListener('click', () => {
+        shadowsOn = !shadowsOn;
+        stage.setShadowMaterial(shadowsOn ? shadowMat : -1);
+        $btnShadow.setAttribute('aria-pressed', shadowsOn);
+        $btnShadow.textContent = 'shadows: ' + (shadowsOn ? 'on' : 'off');
+    });
+    $btnMode.addEventListener('click', () => {
+        blob = blob ? 0 : 1;
+        stage.setShadowMode(blob);
+        $btnMode.textContent = 'shadow: ' + (blob ? 'blob' : 'planar');
+    });
+
+    /* ---- pointer: drag to orbit (movementX/Y, no layout read), wheel to zoom ---- */
+    let dragging = false;
+    $wrap.addEventListener('pointerdown', (e) => { dragging = true; $wrap.setPointerCapture(e.pointerId); });
+    $wrap.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        cam.theta -= e.movementX * 0.006;
+        cam.phi = Math.max(0.25, Math.min(1.4, cam.phi - e.movementY * 0.005));
+        updateCamera(cam);
+    });
+    $wrap.addEventListener('pointerup', (e) => { dragging = false; $wrap.releasePointerCapture(e.pointerId); });
+    $wrap.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        cam.radius = Math.max(12, Math.min(110, cam.radius + Math.sign(e.deltaY) * 3));
+        updateCamera(cam);
+    }, { passive: false });
+
+    /* ---- sizing: one ResizeObserver caches ints; fit() reads the flag, never the DOM per frame ---- */
+    let cssW = 1, cssH = 1, fitDirty = true;
+    const ro = new ResizeObserver((entries) => {
+        const cr = entries[0].contentRect;
+        cssW = Math.max(1, Math.round(cr.width));
+        cssH = Math.max(1, Math.round(cr.height));
+        fitDirty = true;
+    });
+    ro.observe($wrap);
+    function fit() {
+        if (!fitDirty) return;
+        fitDirty = false;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cw = (cssW * dpr) | 0, ch = (cssH * dpr) | 0;
+        if ($stage.width !== cw || $stage.height !== ch) { $stage.width = cw; $stage.height = ch; stage.resize(cssW, cssH, dpr); }
+    }
+
+    /* ---- frame loop: 0 B/frame (no literals, closures, or allocations in the body) ---- */
+    let last = performance.now(), frame = 0, fps = 60;
+    function loop(now) {
+        const dt = now - last; last = now;
+        frame++;
+        fit();
+        if (auto) { cam.theta += dt * 0.00016; updateCamera(cam); }
+        const s = stage.frame(dt);
+        if ((frame & 7) === 0) {
+            fps += (1000 / dt - fps) * 0.15;
+            hud($fps, Math.round(fps));
+            hud($ms, f2(dt));
+            hud($fd, '' + s.facesDrawn);
+            hud($sf, '' + s.shadowFacesDrawn);
+            hud($nodes, '' + s.nodesTotal);
+        }
+        requestAnimationFrame(loop);
+    }
+
+    document.title = 'lite-depth v' + version + ' (LANE_VERSION ' + LANE_VERSION + ') - santorini';
+    requestAnimationFrame(loop);
+
+    /* ---- #profile: dev-only forced-reflow gate (dormant unless the hash asks).
+       Imports @zakkster/lite-layout-profiler ONLY at '#profile'. Never in files[]. ---- */
+    if (location.hash === '#profile') {
+        import('@zakkster/lite-layout-profiler').then((m) => { window.__layout = m.createLayoutProfiler({ warnToConsole: true }); }).catch(() => {});
+        window.addEventListener('unload', () => { if (window.__layout) window.__layout.destroy(); });
+    }
+</script>
+</body>
+</html>
