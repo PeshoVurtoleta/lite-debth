@@ -4,6 +4,88 @@ All notable changes to `@zakkster/lite-depth` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/); this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] - 2026-09-21
+
+Presentation-polish additive minor: three section-8 post-review-backlog items
+that each consume the D7-frozen surface rather than re-cut it -- hemisphere/rim
+shade modes, blob ground shadows, and dash line styles. ADDITIVE: `LANE_VERSION`
+stays `2` and LANES.md is NOT re-cut. No new per-node lane, no new FLAGS bit, no
+new draw sentinel, no sort-key change, no change to the D6 Worker transfer set
+(still 23 keys). Every new field is baked onto the material store (cold, NOT
+`LANE_VERSION`-covered) or held as a stage-level cold toggle. A plain material's
+per-face hot body, a planar shadow pass, and an undashed stroke flush are all
+byte-identical to 3.0.0.
+
+### Added
+
+- **Hemisphere + rim shade modes** -- `material({ mode, up, rim })` /
+  `materialFromRamp(ramp, { mode, up, rim })`. `mode` is `0` plain (the default),
+  `1` hemisphere, or `2` rim, baked once at creation. **Hemisphere** shades by the
+  world normal against a material up-vector: `shadeL = ((dot(worldNormal, up) + 1)
+  * 0.5) * (K-1)`, so a face whose world `normal.y = +1` reads the full-sky step
+  (`K-1`) and `normal.y = -1` reads full ground (`0`), independent of the light.
+  `up` defaults to world `+Y` and is normalized at creation. **Rim** adds a
+  view-dependent silhouette term to the diffuse: `diffuse + rim * (1 -
+  |dot(worldNormal, cameraZ)|)`, so faces turned edge-on to the view brighten;
+  `rim` defaults to `0.6`. Both combine their second world vector into the SINGLE
+  existing `shadeL` Uint8 write (no second lane). Fail-closed at creation
+  (`lite-depth:` colon-form): `mode` outside `0..2` (or non-integer / a
+  stringly-typed value), a non-finite `up` component, or `rim` outside `0..4`
+  throws. `null`/omitted is plain (null is not zero -- an unset mode is plain, not
+  mode-0-by-accident).
+- **Blob ground shadows** -- `stage.setShadowMode(mode)` (STAGE-level, cold): `0`
+  planar flatten (the D5 default), `1` blob. Blob emits ONE unit-circle 12-gon per
+  caster, flattened onto `y=0` along `stage.light` and sized to the caster's ground
+  footprint (its bounding radius times its max scale component), riding the SAME
+  `DRAW_SHADOW` draw path and the SAME D5 keying (layer `L-1`, or the layer-0
+  farthest-extent rule). So `stats.shadowFacesDrawn` counts `1` per caster in blob
+  mode versus `F` (the caster's face count) in planar mode; no new sentinel and no
+  new lane appear. Needs a shadow material set (`setShadowMaterial`) exactly like
+  planar -- with none set, the whole shadow pass is skipped
+  (`shadowFacesDrawn === 0`). Fail-closed: any value other than `0` or `1` throws
+  (`lite-depth:` colon-form). Returns the stage for chaining.
+- **Dash line styles** -- `material({ dash })`: a dash pattern (array of segment
+  lengths) baked once at creation, defensively copied, `null`/omitted = solid.
+  Applied via `ctx.setLineDash` once per stroke style-run flush (both the face-
+  outline stroke path and the explicit `DRAW_STROKE` polyline path), 0 alloc per
+  frame -- one baked array reused, and a shared frozen empty array clears the
+  context for an undashed run without allocating a literal. A context lacking
+  `setLineDash` (a minimal stub) fails closed to solid lines rather than throwing
+  (capability detected once, cold). Fail-closed at creation: a non-array `dash`, or
+  a non-finite / negative segment, throws (`lite-depth:` colon-form).
+- **`Depth.d.ts`**: a `ShadeMode` type; `mode` / `up` / `rim` / `dash` on
+  `Material` and `MaterialOptions`; `materialFromRamp`'s opts widened to include
+  them; and `stage.setShadowMode(0 | 1): Stage`.
+
+### Changed
+
+- **One per-node compare added to the shade dispatch.** Both the on-thread and
+  off-thread collect bodies gain a single `mrec.mode !== 0` test on the
+  already-fetched material record; a `mode !== 0` node routes to a cold
+  `collectShadedNode` clone (its own near-cull / viewport / backface / key path,
+  differing only in the shade write), and the plain path (`mode 0`, the default)
+  falls through byte-identical to 3.0.0. `clipFace` gains one cold material read +
+  compare so a near-clipped mode face shades identically to an unclipped one via
+  the shared `modeFrac` combiner. The frame body is byte-identical to 3.0.0 for
+  plain materials, planar (or absent) shadows, and undashed strokes.
+
+### Notes
+
+- **ADDITIVE, no contract re-cut.** `LANE_VERSION` is unchanged at `2` and LANES.md
+  is byte-identical (untouched). This is a minor: no per-node lane, FLAGS bit,
+  `DRAW_*` sentinel, sort-key, or Worker-transfer-set change. The blob 12-gon and
+  the dash arrays are module-const / material-store data, outside the frozen
+  per-node surface.
+- **Known limitation -- dash style-run aliasing (documented, decided, not a
+  runtime guard).** Dash inherits the pre-existing style-run batching: two
+  materials with equal fill/stroke/lineWidth but DIFFERENT dash patterns share one
+  style run, because the run-break predicate never compares dash. `curDash` is
+  reassigned only when a run OPENS, so in the back-to-front paint order the
+  FIRST-PAINTED (farthest) node's dash wins for the whole run -- NOT "whichever was
+  set last in time". (Measured: with `[4,2]` on the farther node and `[9,1]` on the
+  nearer, `[4,2]` is applied.) To render distinct dashes that would otherwise
+  coexist in one run, give them distinct stroke styles.
+
 ## [3.0.0] - 2026-09-17
 
 Roadmap D8 "Sprites": the billboard draw path. A node marked `billboard` no

@@ -323,9 +323,9 @@ test('A6 Worker parity: bound-Worker sprite output (quad + sort key + spritesDra
 // A8 -- contract + retention.
 // ============================================================================
 
-test('A8 contract: LANE_VERSION===2, version==="3.0.0", the Worker wire stays 23 keys with a live billboard; 4096 add/remove billboard cycles leave Billboard tag + arena counts at 0; reserve() growth seeds the documented default', () => {
+test('A8 contract: LANE_VERSION===2, version==="3.1.0", the Worker wire stays 23 keys with a live billboard; 4096 add/remove billboard cycles leave Billboard tag + arena counts at 0; reserve() growth seeds the documented default', () => {
   assert.equal(LANE_VERSION, 2);
-  assert.equal(version, '3.0.0');
+  assert.equal(version, '3.1.0');
 
   const s = createStage(makeCtx(), { maxNodes: 8, width: 800, height: 600 });
   const gid = s.geometry(geometry.box(1, 1, 1));

@@ -834,6 +834,173 @@ async function phaseG() {
   };
 }
 
+// --- Phase H: presentation polish (v3.1.0) -----------------------------------
+//
+// The v3.1.0 additive minor: hemisphere + rim shade modes (a mode !== 0 material
+// routes to the cold collectShadedNode clone + modeFrac combiner), blob ground
+// shadows (setShadowMode(1): one 12-gon per caster on the SAME DRAW_SHADOW path),
+// and pre-baked dash patterns (curDash rides the style run, c.setLineDash once per
+// stroke flush). This phase gates BOTH correctness oracles AND that the whole
+// polish path -- mode fills + blob shadows + dashed strokes together -- still costs
+// 0 major GC and 0 bytes/op on the frame loop. Every new term must be provably
+// absent from the plain fast path, so a dense mixed scene is the real proof.
+
+// A no-op Canvas2D-shaped sink that ALSO implements setLineDash (a no-op), so the
+// dash flush path runs in the measured window WITHOUT allocating.
+function makeCtxDash() {
+  return {
+    fillStyle: '', strokeStyle: '', lineWidth: 1,
+    setTransform() {}, clearRect() {}, beginPath() {},
+    moveTo() {}, lineTo() {}, closePath() {}, fill() {}, stroke() {}, setLineDash() {},
+  };
+}
+
+// A recording ctx for the polish oracles: fills capture the per-face fillStyle (the
+// shaded LUT step) so the hemisphere sky/ground oracle can read exact colours, and
+// setLineDash counts pattern-vs-clear applications so the dash accounting is exact.
+function polishCtx() {
+  return {
+    fills: [], dashOn: 0, dashOff: 0, fillStyle: '', strokeStyle: '', lineWidth: 1,
+    setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+    setLineDash(a) { if (a && a.length) this.dashOn++; else this.dashOff++; },
+    fill() { this.fills.push('f:' + this.fillStyle); },
+    stroke() { this.fills.push('s:' + this.strokeStyle); },
+  };
+}
+
+// Dense mixed polish scene for the 0-GC / 0-B/op window: half hemisphere fills, half
+// rim fills, every fill a blob-shadow caster (setShadowMode 1), plus dashed stroke
+// polylines. makeCtxDash so the dash flush runs allocation-free every frame.
+function buildPolishStage(count) {
+  const stage = createStage(makeCtxDash(), {
+    maxNodes: count + 16, width: 800, height: 600,
+    camera: { theta: 0.5, phi: 0.9, radius: 30, near: 0.5, far: 200 },
+  });
+  const gid = stage.geometry(geometry.box(1, 1, 1));
+  const lid = stage.geometry(geometry.polyline([[0, 0, 0], [1, 1, 0], [2, 0, 0], [3, 1, 0]]));
+  const hemi = stage.material(material({ r: 120, g: 160, b: 200, mode: 1 }));
+  const rim = stage.material(material({ r: 200, g: 120, b: 90, mode: 2, rim: 0.7 }));
+  const dash = stage.material(material({ stroke: '#00aaff', lineWidth: 2, dash: [6, 3], fill: false }));
+  const smid = stage.material(material({ r: 20, g: 20, b: 24 }));
+  stage.setShadowMaterial(smid);
+  stage.setShadowMode(1);   // blob
+  const side = Math.ceil(Math.cbrt(count));
+  for (let i = 0; i < count; i++) {
+    const gx = i % side, gy = (i / side | 0) % side, gz = (i / (side * side) | 0);
+    stage.addNode(gid, (i % 2) === 0 ? hemi : rim, {
+      x: (gx - side / 2) * 1.6, y: (gy - side / 2) * 1.6 + 4, z: (gz - side / 2) * 1.6,
+      castShadow: true,
+    });
+  }
+  for (let i = 0; i < 8; i++) stage.addNode(lid, dash, { x: (i - 4) * 1.2, y: -6, z: 0 });
+  return stage;
+}
+
+function phaseH() {
+  // --- oracle 1: hemisphere sky/ground (A1) ----------------------------------
+  // A face whose world normal is +up reads shadeL K-1 (full sky -> lut[K-1]); a face
+  // whose world normal is -up reads shadeL 0 (full ground -> lut[0]). Independent of
+  // the directional light. Camera straight above sees the +Y face; straight below the
+  // -Y face. Exact colour oracle, so this cannot pass on the plain path by accident.
+  const hemiMat = material({ r: 120, g: 160, b: 200, mode: 1 });
+  const sky = hemiMat.lut[hemiMat.K - 1], ground = hemiMat.lut[0];
+  let hemiPass = 0;
+  const actx = polishCtx();
+  const above = createStage(actx, { maxNodes: 4, width: 800, height: 600, camera: { theta: 0, phi: 0.05, radius: 10, near: 0.5, far: 100 } });
+  above.addNode(above.geometry(geometry.box(1, 1, 1)), above.material(hemiMat), {}); above.frame(DT);
+  if (actx.fills.indexOf('f:' + sky) >= 0) hemiPass++;    // +Y face (viewed from above) -> full sky
+  const bctx = polishCtx();
+  const below = createStage(bctx, { maxNodes: 4, width: 800, height: 600, camera: { theta: 0, phi: Math.PI - 0.05, radius: 10, near: 0.5, far: 100 } });
+  below.addNode(below.geometry(geometry.box(1, 1, 1)), below.material(hemiMat), {}); below.frame(DT);
+  if (bctx.fills.indexOf('f:' + ground) >= 0) hemiPass++; // -Y face (viewed from below) -> full ground
+
+  // --- oracle 2: rim differs from plain (mode 2 actually shaded) --------------
+  // Same base colour + camera; a rim material must paint at least one face
+  // DIFFERENTLY from the plain material (the silhouette rim boost). If the plain path
+  // ran for the rim material the sequences would be identical.
+  const rimStage = buildOneBox({ r: 200, g: 120, b: 90, mode: 2, rim: 0.7 });
+  const plainStage = buildOneBox({ r: 200, g: 120, b: 90 });
+  const rimF = aboveFills(rimStage), plainF = aboveFills(plainStage);
+  const rimPass = (rimF.length > 0 && rimF.join('|') !== plainF.join('|')) ? 1 : 0;
+
+  // --- oracle 3: blob vs planar shadow count ---------------------------------
+  // One caster mesh: planar emits one DRAW_SHADOW per projected face (> 1); blob emits
+  // exactly ONE 12-gon. shadowFacesDrawn counts DRAW_SHADOW entries either way.
+  const CASTERS = 12;
+  const planar = buildBlobScene(CASTERS, 0), blob = buildBlobScene(CASTERS, 1);
+  const planarShadow = planar.stats.shadowFacesDrawn, blobObs = blob.stats.shadowFacesDrawn;
+  if (!(planarShadow > blobObs)) die('phaseH: planar shadowFacesDrawn (' + planarShadow + ') not > blob (' + blobObs + ') -- blob did not collapse to one poly per caster');
+
+  // --- oracle 4: dash accounting ---------------------------------------------
+  // D dashed stroke polylines -> exactly D setLineDash(pattern) calls; a scene with no
+  // dashed material -> ZERO pattern applications.
+  const DASHED = 6;
+  const dctx = polishCtx();
+  const ds = createStage(dctx, { maxNodes: DASHED + 4, width: 800, height: 600, camera: { theta: 0.3, phi: 1.0, radius: 12, near: 0.5, far: 100 } });
+  const dl = ds.geometry(geometry.polyline([[-1, 0, 0], [0, 1, 0], [1, 0, 0]]));
+  const dm = ds.material(material({ stroke: '#0af', lineWidth: 2, dash: [5, 3], fill: false }));
+  for (let i = 0; i < DASHED; i++) ds.addNode(dl, dm, { x: (i - DASHED / 2) * 0.8, y: 0, z: 0 });
+  ds.frame(DT);
+  const dashObs = dctx.dashOn;
+  // control: no dash material -> zero pattern applications (the plain scene is untouched)
+  const nctx = polishCtx();
+  const ns = createStage(nctx, { maxNodes: 4, width: 800, height: 600 });
+  const ng = ns.geometry(geometry.box(1, 1, 1)), nm = ns.material(material({ r: 200, g: 120, b: 90 }));
+  ns.addNode(ng, nm, {}); ns.frame(DT);
+  if (nctx.dashOn !== 0) die('phaseH: a scene with no dashed material applied a dash pattern ' + nctx.dashOn + ' times (must be 0)');
+
+  // --- 0 major GC + 0 B/op on the combined polish frame ----------------------
+  const stage = buildPolishStage(DENSE);
+  stage.frame(DT);
+  if (stage._drawCount <= 0) die('phaseH: dense polish stage produced an empty draw list');
+  if (stage.stats.shadowFacesDrawn <= 0) die('phaseH: blob shadow pass emitted nothing in the dense scene');
+  let acc = 0;
+  const res = measureOps(function () {
+    const s = stage.frame(DT);
+    acc = acc + s.facesDrawn + s.shadowFacesDrawn;
+  }, { ops: HOT_FRAMES, warmup: 8, source: 'gc', stabilize: 'deep' });
+  if (!Number.isFinite(acc) || acc <= 0) die('phaseH: polish frame loop produced no work (acc=' + acc + ')');
+  const report = checkNoGc(res.summary, RULES);
+
+  const stage2 = buildPolishStage(DENSE);
+  stage2.frame(DT);
+  let acc2 = 0;
+  const alloc = measureAllocs(function () {
+    const s = stage2.frame(DT);
+    acc2 = acc2 + s.facesDrawn + s.shadowFacesDrawn;
+  }, { iterations: 4096, warmup: 16 });
+  if (!Number.isFinite(acc2)) die('phaseH: alloc probe produced non-finite acc');
+
+  return {
+    report, bytesPerCall: alloc.bytesPerCall,
+    hemiPass, hemiExp: 2, rimPass, rimExp: 1,
+    blobObs, blobExp: CASTERS, dashObs, dashExp: DASHED,
+    planarShadow,
+  };
+}
+
+// Read a stage's recording ctx fills. The ctx is not exposed on the stage, so the
+// oracle stages are built with a polishCtx captured by these tiny builders instead.
+function aboveFills(stage) { return stage._polishFills || []; }
+function buildOneBox(matOpts) {
+  const ctx = polishCtx();
+  const s = createStage(ctx, { maxNodes: 4, width: 800, height: 600, camera: { theta: 0.6, phi: 0.9, radius: 8, near: 0.5, far: 100 } });
+  const g = s.geometry(geometry.box(1, 1, 1)), m = s.material(material(matOpts));
+  s.addNode(g, m, {}); s.frame(DT);
+  s._polishFills = ctx.fills;
+  return s;
+}
+function buildBlobScene(casters, mode) {
+  const s = createStage(makeCtxDash(), { maxNodes: casters + 4, width: 800, height: 600, camera: { theta: 0.5, phi: 0.9, radius: 26, near: 0.5, far: 200 } });
+  const g = s.geometry(geometry.box(1, 1, 1)), m = s.material(material({ r: 200, g: 120, b: 90 }));
+  const sm = s.material(material({ r: 20, g: 20, b: 24 }));
+  s.setShadowMaterial(sm); s.setShadowMode(mode);
+  const side = Math.ceil(Math.sqrt(casters));
+  for (let i = 0; i < casters; i++) s.addNode(g, m, { x: (i % side - side / 2) * 2, y: 3, z: ((i / side | 0) - side / 2) * 2, castShadow: true });
+  s.frame(DT);
+  return s;
+}
+
 // --- gate --------------------------------------------------------------------
 
 async function main() {
@@ -854,17 +1021,24 @@ async function main() {
   const d = phaseD();
   const e = await phaseE();
   const f = phaseF();
+  const h = phaseH();
 
   const retentionOk = a.activeCount === 0 && a.nodesCount === 0 &&
     a.trackerSize <= a.residualCeiling && a.findings === 0 &&
     e.residual <= e.RES_E && e.findings === 0;
+  // v3.1.0 polish: hemisphere sky/ground oracle (2/2), rim differs from plain (1/1),
+  // blob collapses to one poly per caster (blobObs === casters), dash applied exactly
+  // once per dashed stroke (dashObs === dashExp), all at 0 major GC / 0 B/op.
+  const polishOk = h.hemiPass === h.hemiExp && h.rimPass === h.rimExp &&
+    h.blobObs === h.blobExp && h.dashObs === h.dashExp &&
+    h.report.ok && h.bytesPerCall === 0;
   // D8: the sprite path must have been exercised at the documented count on
   // BOTH backends -- on-thread (phaseB) and the real bound Worker across the
   // WHOLE measured window (gp.spritesDrawn is the per-frame minimum seen).
   const spritesOk = b.spritesDrawn === SPRITE_COUNT && gp.spritesDrawn === SPRITE_COUNT;
   const budgetOk = b.report.ok && b.bytesPerCall === 0 && d.report.ok && d.bytesPerCall === 0 &&
     e.report.ok && e.bytesPerCall === 0 && f.report.ok && f.bytesPerCall === 0 &&
-    gp.report.ok && gp.bodyBytesPerCall === 0 && spritesOk;
+    gp.report.ok && gp.bodyBytesPerCall === 0 && spritesOk && polishOk;
   const controlOk = c.caught;
 
   const g = b.summary.gc;
@@ -876,7 +1050,10 @@ async function main() {
     ' | alloc=' + b.bytesPerCall + ' B/op pick=' + e.bytesPerCall + ' B/op layers=' + f.bytesPerCall + ' B/op shadowFaces=' + f.shadowFaces +
     ' | worker body=' + gp.bodyBytesPerCall + ' B/op parity=' + gp.parityDraws + ' frames=' + gp.frames + ' sends=' + gp.sends + '/' + gp.returns +
     ' major=' + wg.major + ' maxMs=' + wg.maxMs.toFixed(2) +
-    ' | sprites on-thread=' + b.spritesDrawn + '/' + SPRITE_COUNT + ' worker-min=' + gp.spritesDrawn + '/' + SPRITE_COUNT + '\n');
+    ' | sprites on-thread=' + b.spritesDrawn + '/' + SPRITE_COUNT + ' worker-min=' + gp.spritesDrawn + '/' + SPRITE_COUNT +
+    ' | polish hemi=' + h.hemiPass + '/' + h.hemiExp + ' rim=' + h.rimPass + '/' + h.rimExp +
+    ' blob=' + h.blobObs + '/' + h.blobExp + ' dash=' + h.dashObs + '/' + h.dashExp +
+    ' polishAlloc=' + h.bytesPerCall + ' B/op\n');
 
   if (retentionOk && budgetOk && controlOk) {
     process.stdout.write('ok\n');
@@ -913,6 +1090,15 @@ async function main() {
   }
   if (!controlOk) {
     process.stderr.write('torture: control -- deliberate hot-path leak was NOT caught by the gate\n');
+  }
+  if (!polishOk) {
+    process.stderr.write(
+      'torture: polish -- hemi=' + h.hemiPass + '/' + h.hemiExp + ' rim=' + h.rimPass + '/' + h.rimExp +
+      ' blob=' + h.blobObs + '/' + h.blobExp + ' (planar=' + h.planarShadow + ') dash=' + h.dashObs + '/' + h.dashExp +
+      ' report.ok=' + h.report.ok + ' bytesPerCall=' + h.bytesPerCall + '\n');
+    for (const v of h.report.violations) {
+      process.stderr.write('  violation phaseH ' + v.metric + ' limit=' + v.limit + ' actual=' + v.actual + '\n');
+    }
   }
   die('gate rejected' + (LEAK ? ' (leaky control -- expected)' : ''));
 }

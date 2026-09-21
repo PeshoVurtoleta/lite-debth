@@ -1,5 +1,5 @@
 /**
- * @zakkster/lite-depth -- Zero-GC Canvas2D software-projected 3D (v3.0.0, contract re-frozen at v3.0.0 "Sprites", LANE_VERSION 2)
+ * @zakkster/lite-depth -- Zero-GC Canvas2D software-projected 3D (v3.1.0, contract re-frozen at v3.0.0 "Sprites", LANE_VERSION 2)
  *
  * Zdog's niche — flat-shaded, painter-sorted, stroke-friendly pseudo-3D on a 2D
  * canvas — but arena-backed and allocation-free on the frame loop. Zdog allocates
@@ -110,6 +110,16 @@ const F_BILLBOARD = 1 << FLAGS.get('BILLBOARD'); // consumed by the D8 sprite pa
 const _LOC = new Float64Array(12);   // scratch: local matrix
 const _CEN = new Float64Array(3);    // scratch: view-space node centre
 const _NM = new Float64Array(9);     // scratch: per-node normal matrix (row-major) for the non-uniform shade path
+
+// v3.1.0 module consts (allocated ONCE at load; never per frame).
+// Blob-shadow unit circle: 12 (x,z) points, radius 1. The blob shadow pass scales
+// these by the caster's ground footprint and rides the existing DRAW_SHADOW path.
+const _TAU = Math.PI * 2;
+const _BLOB = new Float64Array(24);
+for (let _k = 0; _k < 12; _k++) { const _a = (_k / 12) * _TAU; _BLOB[_k * 2] = Math.cos(_a); _BLOB[_k * 2 + 1] = Math.sin(_a); }
+// Shared empty dash pattern: setLineDash([]) clears the dash. One frozen array so a
+// run with no dash resets the context WITHOUT allocating a literal per stroke flush.
+const _EMPTY_DASH = [];
 
 // Compose a local 3x4 from translation/quaternion/scale into out.
 function composeTRS(out, tx, ty, tz, qx, qy, qz, qw, sx, sy, sz) {
@@ -342,7 +352,50 @@ export function material(opts) {
     stroke: opts.stroke || null,
     lineWidth: opts.lineWidth || 2,
     fill: opts.fill !== false,
+    // v3.1.0 cold shade-mode + dash fields. Baked ONCE at creation; the material
+    // store is NOT LANE_VERSION-covered, so these add no lane, no key, no wire key.
+    // mode: 0 plain (byte-identical hot path), 1 hemisphere, 2 rim. Default 0 -- the
+    // hot per-node dispatch is `mrec.mode !== 0`, so an unset mode is plain (null is
+    // not zero: an out-of-range mode fails closed here, at creation, never mis-shades).
+    mode: bakeMode(opts.mode),
+    up: bakeUp(opts.up),        // world up-vector for hemisphere (default +Y), normalized
+    rim: bakeRim(opts.rim),     // rim weight (mode 2): added to the diffuse at silhouettes
+    dash: bakeDash(opts.dash),  // pre-allocated dash pattern or null (no dash)
   };
+}
+
+// Cold helpers: validate + bake the v3.1.0 material fields. Fail closed (null is not
+// zero -- an unset value is the plain default, an invalid value throws with a hint).
+function bakeMode(m) {
+  if (m == null) return 0;
+  const mm = m | 0;
+  if (mm !== m || mm < 0 || mm > 2) throw new Error('lite-depth: material mode must be 0 (plain), 1 (hemisphere) or 2 (rim), got ' + m);
+  return mm;
+}
+function bakeUp(u) {
+  const out = new Float64Array(3);
+  let ux = 0, uy = 1, uz = 0;              // world +Y default (hemisphere sky axis)
+  if (u != null) {
+    ux = +u[0]; uy = +u[1]; uz = +u[2];
+    if (!(Number.isFinite(ux) && Number.isFinite(uy) && Number.isFinite(uz))) throw new Error('lite-depth: material up-vector must be finite [x,y,z], got ' + u);
+    const inv = 1 / (Math.hypot(ux, uy, uz) || 1); ux *= inv; uy *= inv; uz *= inv;
+  }
+  out[0] = ux; out[1] = uy; out[2] = uz; return out;
+}
+function bakeRim(r) {
+  if (r == null) return 0.6;
+  // A rim weight is a small non-negative scalar added to the diffuse before the [0,1]
+  // shade clamp (typical 0..1; up to 4 for a hard silhouette). NaN/Inf would launder
+  // through modeFrac and the clamp to silently shade darkest -- fail closed here.
+  if (!(Number.isFinite(r) && r >= 0 && r <= 4)) throw new Error('lite-depth: material rim must be a finite weight in 0..4 (typical 0..1), got ' + r);
+  return r;
+}
+function bakeDash(dsh) {
+  if (dsh == null) return null;
+  if (!Array.isArray(dsh)) throw new Error('lite-depth: material dash must be an array of segment lengths or null, got ' + dsh);
+  const out = new Array(dsh.length);
+  for (let i = 0; i < dsh.length; i++) { const v = +dsh[i]; if (!(Number.isFinite(v) && v >= 0)) throw new Error('lite-depth: material dash segments must be finite and >= 0, got ' + dsh[i]); out[i] = v; }
+  return out;
 }
 
 // Optional lite-hueforge / lite-color-engine ramp bridge (cold path).
@@ -351,7 +404,10 @@ export function materialFromRamp(hexRamp, opts) {
   // Same Uint8 shade-lane cap as material(): a ramp longer than 256 stops cannot
   // be indexed by the shade lane. Fail closed rather than silently truncate.
   if (K > 256) throw new Error('lite-depth: materialFromRamp ramp length ' + K + ' exceeds the 256-step shade-lane cap (shadeL is Uint8) -- trim the ramp to <=256 stops.');
-  const m = { lut: hexRamp.slice(), K, stroke: (opts && opts.stroke) || null, lineWidth: (opts && opts.lineWidth) || 2, fill: !(opts && opts.fill === false) };
+  const m = { lut: hexRamp.slice(), K, stroke: (opts && opts.stroke) || null, lineWidth: (opts && opts.lineWidth) || 2, fill: !(opts && opts.fill === false),
+    // v3.1.0 shade-mode + dash fields, same cold bakes as material(). Default null =>
+    // plain (mode 0): an unset mode is plain, not mode-0-by-accident (null is not zero).
+    mode: bakeMode(opts && opts.mode), up: bakeUp(opts && opts.up), rim: bakeRim(opts && opts.rim), dash: bakeDash(opts && opts.dash) };
   return m;
 }
 
@@ -551,6 +607,13 @@ export function createStage(ctx, opts) {
   // 1.6.0). Set via stage.setShadowMaterial(matId). A caster casts a flat ground
   // shadow only when this is >= 0 AND the node is tagged ShadowCaster.
   let _shadowMat = -1;
+  // Ground-shadow mode (v3.1.0): 0 = planar flatten (D5 default, byte-identical to
+  // 3.0.0), 1 = blob (one 12-gon per caster). STAGE-level + cold; rides DRAW_SHADOW.
+  let _shadowMode = 0;
+  // Dash capability, detected ONCE (cold). setLineDash is universal on a real Canvas2D
+  // (since 2013); a context that lacks it (a minimal stub) simply renders solid lines --
+  // fail closed to no-dash rather than throw. Read only in a stroke flush.
+  const _dashCap = typeof ctx.setLineDash === 'function';
   const _sceneBox = aabb2.setEmpty(aabb2.create());
   const _prevBox = aabb2.setEmpty(aabb2.create());
   // Optional spatial-index DI (cold binding via useSpatialIndex). lite-bvh's
@@ -694,6 +757,14 @@ export function createStage(ctx, opts) {
       throw new Error('lite-depth: setShadowMaterial(matId) needs a registered material id (0..' + (materials.length - 1) + ') or -1 to disable, got ' + matId);
     }
     _shadowMat = matId; return stage;
+  };
+  // Ground-shadow mode toggle (v3.1.0), STAGE-level + cold. 0 = planar flatten (the
+  // D5 default), 1 = blob (one unit-circle 12-gon per caster, sized to its ground
+  // footprint, on the SAME DRAW_SHADOW path -- no new sentinel, no new lane). Fail
+  // closed on any other value (null is not zero).
+  stage.setShadowMode = (mode) => {
+    if (mode !== 0 && mode !== 1) throw new Error('lite-depth: setShadowMode(mode) takes 0 (planar) or 1 (blob), got ' + mode);
+    _shadowMode = mode; return stage;
   };
 
   // Persistent per-node material override (D6.5). COLD: a single lane write on a
@@ -1461,7 +1532,12 @@ export function createStage(ctx, opts) {
       //     the same inverse-transpose gl-matrix's normalFromMat4 builds) ONCE into
       //     _NM here; each face then does N*n, normalize, dot -- the per-face sqrt
       //     is paid only by tainted nodes, never by the uniform majority.
-      const matK1 = materials[matEffL[d]].K - 1;
+      const mrec = materials[matEffL[d]];
+      // v3.1.0 shade-mode dispatch: ONE compare on the already-fetched material record.
+      // A hemisphere/rim material (mode !== 0) routes to the cold collectShadedNode
+      // clone; the plain path (mode 0, the default) falls through byte-identical.
+      if (mrec.mode !== 0) { dc = collectShadedNode(dc, d, g, mrec, near, far, zSpan, bias, halfW, halfH, focal, ortho, orthoK, doClip, lgx, lgy, lgz); continue; }
+      const matK1 = mrec.K - 1;
       const tainted = worldNonUnif[d];   // branch selector: own OR inherited non-uniform
       let Lbx = 0, Lby = 0, Lbz = 0;
       if (tainted !== 0) {
@@ -1802,7 +1878,12 @@ export function createStage(ctx, opts) {
       //     the same inverse-transpose gl-matrix's normalFromMat4 builds) ONCE into
       //     _NM here; each face then does N*n, normalize, dot -- the per-face sqrt
       //     is paid only by tainted nodes, never by the uniform majority.
-      const matK1 = materials[matEffL[d]].K - 1;
+      const mrec = materials[matEffL[d]];
+      // v3.1.0 shade-mode dispatch: ONE compare on the already-fetched material record.
+      // A hemisphere/rim material (mode !== 0) routes to the cold collectShadedNode
+      // clone; the plain path (mode 0, the default) falls through byte-identical.
+      if (mrec.mode !== 0) { dc = collectShadedNode(dc, d, g, mrec, near, far, zSpan, bias, halfW, halfH, focal, ortho, orthoK, doClip, lgx, lgy, lgz); continue; }
+      const matK1 = mrec.K - 1;
       const tainted = worldNonUnif[d];   // branch selector: own OR inherited non-uniform
       let Lbx = 0, Lby = 0, Lbz = 0;
       if (tainted !== 0) {
@@ -2013,6 +2094,107 @@ export function createStage(ctx, opts) {
     stage._draw.clipRef = clipRef;
   }
 
+  // Cold: shade fraction [0,1] for a hemisphere/rim material face (v3.1.0). Computes
+  // the NORMALIZED world normal (uniform: W*n; non-uniform: the _NM inverse-transpose
+  // held by the collect pass) then combines the directional light with a SECOND world
+  // vector -- the material up-vector (hemisphere) or the camera z-axis V[8..10] (rim)
+  // -- into a single fraction. Shared by collectShadedNode's face loop AND clipFace so
+  // a near-clipped mode face shades IDENTICALLY to an unclipped one. Zero alloc.
+  function modeFrac(mode, mrec, tainted, d, nx, ny, nz, lgx, lgy, lgz) {
+    const D = nodes.data;
+    let wx, wy, wz;
+    if (tainted !== 0) {
+      wx = _NM[0] * nx + _NM[1] * ny + _NM[2] * nz;
+      wy = _NM[3] * nx + _NM[4] * ny + _NM[5] * nz;
+      wz = _NM[6] * nx + _NM[7] * ny + _NM[8] * nz;
+    } else {
+      wx = D.m0[d] * nx + D.m1[d] * ny + D.m2[d] * nz;
+      wy = D.m4[d] * nx + D.m5[d] * ny + D.m6[d] * nz;
+      wz = D.m8[d] * nx + D.m9[d] * ny + D.m10[d] * nz;
+    }
+    const ln2 = wx * wx + wy * wy + wz * wz;
+    if (!(ln2 > 0)) return mode === 1 ? 0.5 : 0;   // degenerate normal: hemisphere horizon / rim dark
+    const invL = 1 / Math.sqrt(ln2);
+    wx *= invL; wy *= invL; wz *= invL;
+    if (mode === 1) {
+      const up = mrec.up;
+      // Hemisphere: dot(worldN, up) in [-1,1] mapped to [0,1]. n.up = +1 -> full sky
+      // (shadeL K-1), n.up = -1 -> full ground (shadeL 0). Independent of the light.
+      return (wx * up[0] + wy * up[1] + wz * up[2] + 1) * 0.5;
+    }
+    // Rim (mode 2): diffuse + rim * (1 - |dot(worldN, cameraZ)|). V[8..10] is the camera
+    // z-axis, so faces turned edge-on to the view (silhouette) get the rim boost.
+    const V = stage.camera.view;
+    let nd = wx * lgx + wy * lgy + wz * lgz; if (nd < 0) nd = 0;
+    const rdl = wx * V[8] + wy * V[9] + wz * V[10];
+    return nd + mrec.rim * (1 - (rdl < 0 ? -rdl : rdl));
+  }
+
+  // Cold: hemisphere/rim shade collect for a mode !== 0 node (v3.1.0). A clone of the
+  // per-node shade setup + face loop, differing ONLY in the shade write -- modeFrac
+  // combines the light with a second world vector into the SINGLE shadeL step (no new
+  // lane, one Uint8 write per face). Same near-cull / viewport / backface / key path as
+  // the plain loop; a straddling face drops to clipFace, which self-detects the mode and
+  // calls the SAME modeFrac (so clipped and unclipped mode faces shade identically).
+  // Routed here by the one per-node compare in both frame bodies.
+  function collectShadedNode(dc, d, g, mrec, near, far, zSpan, bias, halfW, halfH, focal, ortho, orthoK, doClip, lgx, lgy, lgz) {
+    const D = nodes.data, st = stage.stats, flags = D.flags;
+    const matK1 = mrec.K - 1, mode = mrec.mode, layer = D.layer[d];
+    const vx0 = _vx0, vy0 = _vy0, vx1 = _vx1, vy1 = _vy1;
+    const tainted = worldNonUnif[d];
+    // Non-uniform node: build the inverse-transpose normal matrix into _NM ONCE, so both
+    // modeFrac (below) and clipFace read the same node normal matrix. Uniform nodes need
+    // no _NM -- modeFrac uses the world upper-3x3 directly.
+    if (tainted !== 0) {
+      if ((flags[d] & F_NONUNIF) !== 0) st.nodesNonUniform++;
+      const M0 = D.m0[d], M1 = D.m1[d], M2 = D.m2[d], M4 = D.m4[d], M5 = D.m5[d], M6 = D.m6[d], M8 = D.m8[d], M9 = D.m9[d], M10 = D.m10[d];
+      const C00 = M5 * M10 - M6 * M9, C01 = -(M4 * M10 - M6 * M8), C02 = M4 * M9 - M5 * M8;
+      const C10 = -(M1 * M10 - M2 * M9), C11 = M0 * M10 - M2 * M8, C12 = -(M0 * M9 - M1 * M8);
+      const C20 = M1 * M6 - M2 * M5, C21 = -(M0 * M6 - M2 * M4), C22 = M0 * M5 - M1 * M4;
+      const det = M0 * C00 + M1 * C01 + M2 * C02;
+      const invDet = det !== 0 ? 1 / det : 0;
+      _NM[0] = C00 * invDet; _NM[1] = C01 * invDet; _NM[2] = C02 * invDet;
+      _NM[3] = C10 * invDet; _NM[4] = C11 * invDet; _NM[5] = C12 * invDet;
+      _NM[6] = C20 * invDet; _NM[7] = C21 * invDet; _NM[8] = C22 * invDet;
+    }
+    const base = vertBase[d], off = g.faceVertOffset, fv = g.faceVerts, F = g.F, fn = g.faceNormal;
+    for (let fi = 0; fi < F; fi++) {
+      const o0 = off[fi], o1 = off[fi + 1], n = o1 - o0;
+      let nearBad = false, czSum = 0;
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+      for (let j = o0; j < o1; j++) {
+        const vi = base + fv[j], z = viewZ[vi];
+        if (z > -near) { nearBad = true; break; }
+        czSum += z;
+        const X = screenXY[vi * 2], Y = screenXY[vi * 2 + 1];
+        if (X < minx) minx = X; if (X > maxx) maxx = X; if (Y < miny) miny = Y; if (Y > maxy) maxy = Y;
+      }
+      if (nearBad) {
+        let straddles = false;
+        if (doClip) { for (let j = o0; j < o1; j++) { if (viewZ[base + fv[j]] <= -near) { straddles = true; break; } } }
+        if (straddles) dc = clipFace(dc, d, fi, near, far, zSpan, tainted, 0, 0, 0, matK1, bias, layer, halfW, halfH, focal, ortho, orthoK);
+        else st.facesCulled++;
+        continue;
+      }
+      if (!(minx <= vx1 && maxx >= vx0 && miny <= vy1 && maxy >= vy0)) { st.facesCulled++; continue; }
+      const a0 = base + fv[o0], a1 = base + fv[o0 + 1], a2 = base + fv[o0 + 2];
+      const ax = screenXY[a0 * 2], ay = screenXY[a0 * 2 + 1];
+      const bx = screenXY[a1 * 2], by = screenXY[a1 * 2 + 1];
+      const cx2 = screenXY[a2 * 2], cy2 = screenXY[a2 * 2 + 1];
+      const area = (bx - ax) * (cy2 - ay) - (cx2 - ax) * (by - ay);
+      if (area >= 0 && (flags[d] & F_DOUBLE) === 0) { st.facesCulled++; continue; }
+      const cz = czSum / n + bias;
+      drawKey[dc] = packKey(layer, quantize(cz, near, far, zSpan));
+      drawNode[dc] = d; drawFace[dc] = fi; matOverride[dc] = D.matEff[d];
+      const nx = fn[fi * 3], ny = fn[fi * 3 + 1], nz = fn[fi * 3 + 2];
+      let ndl = modeFrac(mode, mrec, tainted, d, nx, ny, nz, lgx, lgy, lgz);
+      if (ndl < 0) ndl = 0; else if (ndl > 1) ndl = 1;
+      shadeL[dc] = (ndl * matK1) | 0;
+      dc++;
+    }
+    return dc;
+  }
+
   function clipFace(dc, d, fi, near, far, zSpan, tainted, Lbx, Lby, Lbz, matK1, bias, layer, halfW, halfH, focal, ortho, orthoK) {
     const D = nodes.data, st = stage.stats;
     if (clipXY === null) ensureClip();
@@ -2076,8 +2258,15 @@ export function createStage(ctx, opts) {
     // back-rotated light; tainted: the per-node normal matrix _NM still holds this
     // node's inverse-transpose from the collect pass).
     const fn = g.faceNormal, nx = fn[fi * 3], ny = fn[fi * 3 + 1], nz = fn[fi * 3 + 2];
+    // v3.1.0: a hemisphere/rim material (mode !== 0) routes to the SAME modeFrac
+    // combiner collectShadedNode uses, so a near-clipped mode face shades identically
+    // to an unclipped one. A plain material (mode 0, the default) takes the byte-
+    // identical light path below; this adds only one cold material read + compare.
+    const mrec = materials[D.matEff[d]];
     let ndl;
-    if (tainted !== 0) {
+    if (mrec.mode !== 0) {
+      ndl = modeFrac(mrec.mode, mrec, tainted, d, nx, ny, nz, stage.light[0], stage.light[1], stage.light[2]);
+    } else if (tainted !== 0) {
       const wnx = _NM[0] * nx + _NM[1] * ny + _NM[2] * nz;
       const wny = _NM[3] * nx + _NM[4] * ny + _NM[5] * nz;
       const wnz = _NM[6] * nx + _NM[7] * ny + _NM[8] * nz;
@@ -2227,6 +2416,40 @@ export function createStage(ctx, opts) {
         const q = quantize(cvz - rad + bias, near, far, zSpan);
         layer0Depth = q > 0 ? q - 1 : 0;
       }
+      // Blob mode (v3.1.0): ONE unit-circle 12-gon per caster, flattened onto y=0 along
+      // the light and sized to the caster's ground footprint (bounding radius). Rides the
+      // SAME DRAW_SHADOW path and the SAME D5 keying (layer L-1 or the layer-0 far rule),
+      // so shadowFacesDrawn counts ONE per caster (vs F in planar). No new sentinel/lane.
+      if (_shadowMode === 1) {
+        const cgy = M7 * invLy, cgx = M3 - cgy * lgx, cgz = M11 - cgy * lgz;  // caster centre on y=0 along light
+        const r = g.radius * Math.max(Math.abs(D.sx[d]), Math.abs(D.sy[d]), Math.abs(D.sz[d]));
+        if (dc >= maxDrawFaces) { st.facesOverflowed++; return dc; }          // draw-list overflow
+        const w0 = _clipWrite;
+        if (w0 + 12 > capVerts) { st.facesOverflowed++; return dc; }          // shadow/clip vert overflow
+        let czSum = 0, minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity, bad = false;
+        for (let k = 0; k < 12; k++) {
+          const gxw = cgx + r * _BLOB[k * 2], gzw = cgz + r * _BLOB[k * 2 + 1];
+          const vx = V[0] * gxw + V[2] * gzw + V[3];       // y=0, so V[1]*0 drops out
+          const vy = V[4] * gxw + V[6] * gzw + V[7];
+          const vz = V[8] * gxw + V[10] * gzw + V[11];
+          if (!(vz <= -near)) { bad = true; break; }       // behind near (or NaN) -> skip blob, fail closed
+          czSum += vz;
+          let sX, sY;
+          if (ortho) { sX = halfW + vx * orthoK; sY = halfH - vy * orthoK; }
+          else { const inv = focal / (-vz); sX = halfW + vx * inv; sY = halfH - vy * inv; }
+          cw[(w0 + k) * 2] = sX; cw[(w0 + k) * 2 + 1] = sY;
+          if (sX < minx) minx = sX; if (sX > maxx) maxx = sX; if (sY < miny) miny = sY; if (sY > maxy) maxy = sY;
+        }
+        if (bad) continue;                                 // _clipWrite not advanced -> slots reused
+        if (!(minx <= _vx1 && maxx >= _vx0 && miny <= _vy1 && maxy >= _vy0)) continue;  // viewport cull
+        const sdepth = layer === 0 ? layer0Depth : quantize(czSum / 12 + bias + SHADOW_DEPTH_BIAS, near, far, zSpan);
+        drawKey[dc] = packKey(slayer, sdepth);
+        drawNode[dc] = d; drawFace[dc] = DRAW_SHADOW; cr[dc] = (w0 << 5) | 12;
+        matOverride[dc] = smat; shadeL[dc] = 0;            // darkest ramp step (flat shadow)
+        _clipWrite = w0 + 12;
+        dc++;
+        continue;                                          // one blob per caster; skip the planar face loop
+      }
       for (let fi = 0; fi < F; fi++) {
         const o0 = off[fi], o1 = off[fi + 1], vn = o1 - o0;
         if (vn < 3 || vn > 31) continue;                 // clipRef packs count in 5 bits (0..31)
@@ -2284,7 +2507,10 @@ export function createStage(ctx, opts) {
     // For the default fill:true / stroke:null material only the style breaks a run,
     // so the fill path is byte-identical to v1.3.0. Shade is a single shadeL read;
     // the v1.3.0 per-face quatRotate + dot + clamp + float-to-int is GONE.
-    let curStyle = null, open = false, curFill = false, curStroke = null, curLineWidth = 0;
+    // v3.1.0: curDash rides the run exactly like curLineWidth -- assigned when a run
+    // opens, applied via c.setLineDash ONLY in a stroke flush (below). null => solid;
+    // _EMPTY_DASH ([]) clears the context without allocating a literal per flush.
+    let curStyle = null, open = false, curFill = false, curStroke = null, curLineWidth = 0, curDash = null;
 
     for (let i = 0; i < dc; i++) {
       const e = order[i], d = drawNode[e], fi = drawFace[e];
@@ -2298,9 +2524,10 @@ export function createStage(ctx, opts) {
       // `fi >= DRAW_SHADOW`) routes all FOUR cold entry kinds out of the fill path.
       if (fi >= DRAW_SPRITE) {
         if (fi === DRAW_STROKE) {  // stroke polyline
-          if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; c.stroke(); st.drawCalls++; } open = false; curStyle = null; }
+          if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; if (_dashCap) c.setLineDash(curDash || _EMPTY_DASH); c.stroke(); st.drawCalls++; } open = false; curStyle = null; }
           c.strokeStyle = mat.stroke || mat.lut[mat.K - 1];
           c.lineWidth = mat.lineWidth;
+          if (_dashCap) c.setLineDash(mat.dash || _EMPTY_DASH);   // v3.1.0: dash the polyline (solid if none); one baked array, 0 alloc
           c.beginPath();
           for (let v = 0; v < g.V; v++) { const X = screenXY[(base + v) * 2], Y = screenXY[(base + v) * 2 + 1]; if (v === 0) c.moveTo(X, Y); else c.lineTo(X, Y); }
           c.stroke(); st.drawCalls++; st.facesDrawn++;
@@ -2315,8 +2542,8 @@ export function createStage(ctx, opts) {
         const ref = clipRef[e], cvN = ref & 31, cw0 = ref >>> 5;
         const cstyle = mat.lut[shadeL[e]], cfill = mat.fill, cstroke = mat.stroke;
         if (cstyle !== curStyle || cfill !== curFill || cstroke !== curStroke) {
-          if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; c.stroke(); st.drawCalls++; } }
-          c.fillStyle = cstyle; curStyle = cstyle; curFill = cfill; curStroke = cstroke; curLineWidth = mat.lineWidth; c.beginPath(); open = true;
+          if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; if (_dashCap) c.setLineDash(curDash || _EMPTY_DASH); c.stroke(); st.drawCalls++; } }
+          c.fillStyle = cstyle; curStyle = cstyle; curFill = cfill; curStroke = cstroke; curLineWidth = mat.lineWidth; curDash = mat.dash; c.beginPath(); open = true;
         }
         for (let k = 0; k < cvN; k++) { const X = clipXY[(cw0 + k) * 2], Y = clipXY[(cw0 + k) * 2 + 1]; if (k === 0) c.moveTo(X, Y); else c.lineTo(X, Y); }
         c.closePath();
@@ -2328,8 +2555,8 @@ export function createStage(ctx, opts) {
       const fillNow = mat.fill, strokeNow = mat.stroke;
 
       if (style !== curStyle || fillNow !== curFill || strokeNow !== curStroke) {
-        if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; c.stroke(); st.drawCalls++; } }
-        c.fillStyle = style; curStyle = style; curFill = fillNow; curStroke = strokeNow; curLineWidth = mat.lineWidth; c.beginPath(); open = true;
+        if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; if (_dashCap) c.setLineDash(curDash || _EMPTY_DASH); c.stroke(); st.drawCalls++; } }
+        c.fillStyle = style; curStyle = style; curFill = fillNow; curStroke = strokeNow; curLineWidth = mat.lineWidth; curDash = mat.dash; c.beginPath(); open = true;
       }
       const off = g.faceVertOffset[fi], o1 = g.faceVertOffset[fi + 1], fv = g.faceVerts;
       for (let j = off; j < o1; j++) {
@@ -2339,10 +2566,10 @@ export function createStage(ctx, opts) {
       c.closePath();
       st.facesDrawn++;
     }
-    if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; c.stroke(); st.drawCalls++; } }
+    if (open) { if (curFill) { c.fill(); st.drawCalls++; } if (curStroke) { c.strokeStyle = curStroke; c.lineWidth = curLineWidth; if (_dashCap) c.setLineDash(curDash || _EMPTY_DASH); c.stroke(); st.drawCalls++; } }
   }
 
   return stage;
 }
 
-export const version = '3.0.0';
+export const version = '3.1.0';

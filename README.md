@@ -38,6 +38,7 @@ The render loop (transform → project → cull → radix sort → paint) produc
 - **One packed sort key, three jobs.** `key = (layer << 26) | quantize26(viewZ + depthBias)`. A per-node `depthBias` is the manual escape hatch for popping on interpenetrating meshes; a `layer` lane forces ordering outright (HUD props always over scenery). Same radix passes, zero extra cost.
 - **Seven primitives + custom meshes.** Box, plane, sphere, cylinder, cone, polyline, `heightfield` (grid-surface relief), and `custom(verts, faces)` — quads and n-gons are first-class (a box is 6 quad faces, not 12 tris). Face normals precomputed with Newell's method.
 - **Screen-space sprites (billboards).** A node marked `billboard` draws one flat camera-facing quad instead of its geometry -- and its `spriteW`/`spriteH` are in SCREEN PIXELS, so a marker or HUD label holds a constant on-screen size at any camera distance (world-space `scale` shrinks with perspective; a sprite does not). Sorted, layered, and pickable exactly like a face. Zero added per-frame cost when no node is a billboard.
+- **Presentation polish, zero hot-path cost (v3.1.0).** Three additive material/stage options for richer scenes: **hemisphere + rim shade modes** (`material({ mode })` -- sky/ground gradient by world normal, or a view-dependent silhouette term), **blob ground shadows** (`stage.setShadowMode(1)` -- one 12-gon per caster instead of the full planar flatten), and **dash line styles** (`material({ dash })` baked once, applied per stroke run). All additive: `LANE_VERSION` stays 2, no frozen contract re-cut. A plain material, a planar shadow, and an undashed stroke are byte-identical to 3.0.0 -- the only hot-body change is one per-node compare on the shade dispatch.
 - **Flat shading without string churn.** Each material pre-bakes a K-step hex ramp at creation (K capped at 256 — the shade lane is a `Uint8Array`, so a longer ramp throws rather than wrapping). Shading is lit from the node's **world** matrix (the same transform the face is drawn from, so a child of a rotated/scaled parent is lit correctly), computed once per node during collect and baked into a per-draw shade lane; the paint loop is a single `material.lut[shade]` read — no per-face normal math, no `rgb(...)` built in the loop.
 - **Hybrid precision.** `Float32Array` for static geometry stores (read-only at project time, memory-dense); `Float64Array` for frame arenas and math registers, so screen coordinates never silently up-cast before `moveTo`/`lineTo`.
 - **Real runtime dependencies.** [`lite-arena`](https://www.npmjs.com/package/@zakkster/lite-arena) · [`lite-fastbit32`](https://www.npmjs.com/package/@zakkster/lite-fastbit32) (flag namespace) · [`lite-aabb`](https://www.npmjs.com/package/@zakkster/lite-aabb) (per-face viewport cull). Optional cold-path peers: `lite-signal` (DI bindings), `lite-raf`, `lite-clock`, `lite-sprite-cache`.
@@ -149,7 +150,8 @@ stage.addNode(relief, mat, { x: 0, y: 0, z: 0 });
 
 ### Materials
 
-`material({ r, g, b, ambient, steps, stroke, lineWidth, fill })` bakes a K-step
+`material({ r, g, b, ambient, steps, stroke, lineWidth, fill, mode, up, rim, dash })`
+bakes a K-step
 hex ramp at creation. `materialFromRamp(hexRamp, opts)` takes a ready-made ramp —
 e.g. an OKLCH scale from [`@zakkster/lite-hueforge`](https://www.npmjs.com/package/@zakkster/lite-hueforge).
 `steps` (and a ramp length) is capped at **256**: the per-frame shade lane is a
@@ -158,6 +160,70 @@ silently wrapping the index to step 0. `fill: false` now emits **no** `fill()`
 (before v1.4.0 it filled anyway); a `stroke` colour outlines the face in the same
 style-run batch, so `fill: false` + `stroke` is a wireframe and `fill: true` +
 `stroke` is fill-then-outline.
+
+#### Shade modes, blob shadows, and dashes (v3.1.0)
+
+Three additive presentation options. Each reads the D7-frozen surface rather than
+re-cutting it: `LANE_VERSION` stays `2`, LANES.md is untouched, and no per-node
+lane, FLAGS bit, draw sentinel, sort key, or Worker transfer key changes. The new
+material fields are baked once at creation (the material store is not
+`LANE_VERSION`-covered); the shadow mode is a stage-level cold toggle.
+
+**Hemisphere + rim shade modes** -- `material({ mode, up, rim })`. `mode` is `0`
+plain (the default), `1` hemisphere, or `2` rim:
+
+- **hemisphere** shades by the world normal against an up-vector -- a sky/ground
+  gradient. `shadeL = ((dot(worldNormal, up) + 1) / 2) * (K-1)`, so a face whose
+  world `normal.y = +1` reads the full-sky step and `normal.y = -1` reads full
+  ground, independent of the light. `up` defaults to world `+Y` (normalized at
+  creation).
+- **rim** adds a view-dependent silhouette term to the diffuse:
+  `diffuse + rim * (1 - |dot(worldNormal, cameraZ)|)`, so faces turned edge-on to
+  the view brighten. `rim` defaults to `0.6`.
+
+The plain path (`mode 0`) is unchanged and byte-identical to 3.0.0; the only
+hot-body cost is one per-node compare that routes a `mode != 0` node to a cold
+shade-collect clone, folding the second term into the same single `shadeL` write
+(no second lane). Both modes combine cleanly with the existing world-normal shading
+and its uniform / inverse-transpose paths. Fail-closed at creation (`lite-depth:`
+colon-form): a `mode` outside `0..2`, a non-finite `up`, or a `rim` outside `0..4`
+throws; `null`/omitted is plain (null is not zero).
+
+**Blob ground shadows** -- `stage.setShadowMode(mode)` (stage-level, cold): `0`
+planar flatten (the D5 default), `1` blob. Blob emits **one 12-gon per caster**,
+flattened onto `y=0` along `stage.light` and sized to the caster's ground footprint,
+riding the same `DRAW_SHADOW` draw path and the same D5 keying as the planar pass.
+So `stats.shadowFacesDrawn` counts `1` per caster in blob mode versus `F` (the
+caster's face count) in planar mode. It needs a shadow material set
+(`setShadowMaterial`) exactly like the planar pass -- with none set, the whole
+shadow pass is skipped. Any value other than `0` or `1` throws (`lite-depth:`
+colon-form); the call returns the stage for chaining.
+
+```js
+const shadowMat = stage.material(material({ r: 20, g: 20, b: 24 }));
+stage.setShadowMaterial(shadowMat);   // required, exactly like the planar pass
+stage.setShadowMode(1);               // 0 planar (default) | 1 blob
+stage.setCastShadow(caster, true);
+```
+
+**Dash line styles** -- `material({ dash })`, an array of segment lengths baked once
+(defensively copied), applied via `ctx.setLineDash` once per stroke style-run flush
+(both the face-outline stroke and the `polyline` `DRAW_STROKE` path), **0
+allocation per frame**. `null`/omitted is a solid line. A context lacking
+`setLineDash` (a minimal stub) falls back to solid rather than throwing. Fail-closed
+at creation: a non-array `dash`, or a non-finite / negative segment, throws.
+
+```js
+const dashed = stage.material(material({ fill: false, stroke: '#0af', dash: [6, 3] }));
+```
+
+> **Known limitation (dash style-run aliasing).** Dash inherits the pre-existing
+> style-run batching: two materials with equal `fill`/`stroke`/`lineWidth` but
+> different `dash` share one style run, because the run-break predicate never
+> compares dash. The dash is set only when a run opens, so in the back-to-front
+> paint order the **first-painted (farthest)** node's dash wins for the whole run --
+> not "whichever was set last in time". Give distinct dashes distinct stroke styles
+> if they must coexist in one run.
 
 ### Nodes
 

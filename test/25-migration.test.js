@@ -237,7 +237,7 @@ test('sanity: the REAL (unshimmed) @zakkster/lite-aabb currently satisfies FORMA
 
 test('D8 migration delta: LANE_VERSION 1 -> 2 added spriteW/spriteH lanes + DRAW_SPRITE, and consumed (never renumbered) the BILLBOARD bit', () => {
   assert.equal(LANE_VERSION, 2, 'the migrated contract must read LANE_VERSION=2');
-  assert.equal(version, '3.0.0', 'the semver export must read the D8 cut, 3.0.0');
+  assert.equal(version, '3.1.0', 'the semver export reads 3.1.0 (v3.1.0 polish minor); LANE_VERSION stays the D8 cut, 2');
 
   const s = createStage(makeCtx(), { maxNodes: 4, width: 800, height: 600 });
   const D = s.nodes.data;

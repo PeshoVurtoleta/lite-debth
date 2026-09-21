@@ -130,11 +130,59 @@ test('LANE_VERSION 2 / Table B: the real per-frame Worker message carries EXACTL
 test('LANE_VERSION is a distinct numeric axis from the semver `version` export', () => {
   assert.equal(LANE_VERSION, 2, 'LANE_VERSION must be 2 for this frozen contract (D8 "Sprites" re-cut)');
   assert.equal(typeof LANE_VERSION, 'number');
-  assert.equal(version, '3.0.0');
+  assert.equal(version, '3.1.0');
   assert.equal(typeof version, 'string');
   // Different types on different axes: a LANE_VERSION bump is not implied by (and
   // must never be conflated with) a semver bump, and vice versa.
   assert.notEqual(String(LANE_VERSION), version);
+});
+
+// ============================================================================
+// v3.1.0 "polish" (hemisphere/rim shade modes, blob shadows, dash line styles)
+// -- briefs/polish.md A4: PROOF this additive minor did NOT re-cut the frozen
+// contract. mode/up/rim/dash are baked onto the MATERIAL record (a plain JS
+// object returned by material()/materialFromRamp(), never a per-node lane),
+// so Table A (lane count) and Table B (Worker transfer-set count) MUST stay
+// byte-identical to the D8 "Sprites" snapshot above -- re-asserted here,
+// standalone, as the proof this minor stayed additive.
+// ============================================================================
+
+test('v3.1.0 polish: LANE_VERSION is UNCHANGED at 2 (additive minor); semver version is 3.1.0 after /release', () => {
+  assert.equal(LANE_VERSION, 2, 'the "polish" minor must NOT bump LANE_VERSION -- mode/up/rim/dash live on the material store, not a per-node lane');
+  assert.equal(version, '3.1.0', 'the additive minor bumped semver to 3.1.0 while LANE_VERSION stayed 2 -- proof the two axes move independently');
+});
+
+test('v3.1.0 polish: Table A lane count is UNCHANGED at 31 (mode/up/rim/dash added NO per-node lane)', () => {
+  const s = createStage(makeCtx(), { maxNodes: 4, camera: DOWN_Z });
+  const actualNames = Object.keys(s.nodes.data);
+  assert.equal(actualNames.length, 31, 'Table A must still have EXACTLY 31 lanes -- the polish minor bakes its new fields onto the material record (material()/materialFromRamp()), never onto a per-node lane');
+  assert.deepEqual(new Set(actualNames), new Set(EXPECTED_LANES.map((e) => e[0])), 'the polish minor must not have added, removed, or renamed any per-node lane');
+});
+
+test('v3.1.0 polish: Table B Worker transfer-set count is UNCHANGED at 23 keys, even with hemisphere/rim/blob/dash materials live in the scene', () => {
+  const s = createStage(makeCtx(), { maxNodes: 8, camera: DOWN_Z });
+  const gid = s.geometry(geometry.box(1, 1, 1));
+  // A hemisphere node, a rim node, a blob-mode shadow caster, and a dashed
+  // stroke node -- all four v3.1.0 features live in the SAME scene sent over
+  // the wire, proving none of them added a transfer-set key.
+  const hemi = s.material(material({ mode: 1 }));
+  const rim = s.material(material({ mode: 2, rim: 0.5 }));
+  const dash = s.material(material({ stroke: '#f00', dash: [4, 2], fill: false }));
+  const smat = s.material(material({ r: 10, g: 10, b: 10 }));
+  s.setShadowMaterial(smat);
+  s.setShadowMode(1);
+  s.addNode(gid, hemi, { x: 0, y: 0, z: 0, castShadow: true });
+  s.addNode(gid, rim, { x: 1, y: 0, z: 0 });
+  s.addNode(s.geometry(geometry.polyline([[-1, 0, 0], [1, 0, 0]])), dash, { x: -1, y: 0, z: 0 });
+
+  const fw = makeCapturingWorker();
+  s.useWorker(fw);
+  s.frame(DT);
+  const sent = fw.posted.find((m) => m && m.kind === 'f');
+  assert.ok(sent && sent.lanes, 'precondition: a per-frame lane message was actually sent');
+  const keys = Object.keys(sent.lanes);
+  assert.equal(keys.length, 23, 'the transfer set must STAY exactly 23 keys with hemisphere/rim/blob/dash materials live in the scene -- polish state lives on the material store (cold, never per-node), not the wire');
+  assert.deepEqual(new Set(keys), new Set(EXPECTED_SEND_KEYS), 'transfer set membership must still match Table B exactly');
 });
 
 // ============================================================================

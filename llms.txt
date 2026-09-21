@@ -1,4 +1,4 @@
-# @zakkster/lite-depth v3.0.0
+# @zakkster/lite-depth v3.1.0
 
 Zero-GC Canvas2D software-projected 3D. Zdog's niche (flat-shaded, painter-sorted
 pseudo-3D on a 2D canvas), arena-backed and allocation-free per frame. Single-file
@@ -57,6 +57,12 @@ depend on). createStage asserts it === 1 and throws if the peer ever drifts.
   init, and the Billboard arena tag stay in lockstep so a consumer can still walk
   billboards in O(members). FLAGS is FULL at 8/8 -- the sprite pass REUSES this bit,
   it does not add one. See LANES.md for the full FLAGS freeze table.
+- v3.1.0 (hemisphere/rim shade, blob shadows, dash styles) is ADDITIVE: LANE_VERSION
+  is UNCHANGED at 2 and LANES.md is NOT re-cut. It adds no per-node lane, no FLAGS
+  bit, no DRAW_* sentinel, no sort-key change, and no change to the 23-key Worker
+  transfer set. Every new field is baked onto the material store (cold, not
+  LANE_VERSION-covered) or is a stage-level cold toggle; the blob 12-gon is a
+  module-const scaled into existing shadow-clip scratch.
 
 ## createStage(ctx, opts) -> Stage
 
@@ -102,8 +108,9 @@ Quads/n-gons first-class. Normals via Newell's method.
 ## Material (register with stage.material(m) -> id)
 
     material({ r=90,g=200,b=120, ambient=0.35, steps=64, stroke=null,
-               lineWidth=2, fill=true })   // bakes a K-step hex ramp
-    materialFromRamp(hexRamp, { stroke, lineWidth, fill })  // e.g. lite-hueforge scale
+               lineWidth=2, fill=true,
+               mode=0, up=[0,1,0], rim=0.6, dash=null })   // bakes a K-step hex ramp
+    materialFromRamp(hexRamp, { stroke, lineWidth, fill, mode, up, rim, dash })  // e.g. lite-hueforge scale
 Per-frame shade is one LUT index, baked into the shade lane during collect and
 read once by paint: lut[shade]. No per-frame string build, no per-face normal math
 in the paint loop.
@@ -113,6 +120,26 @@ creation (fail closed, did-you-mean hint) rather than silently wrapping to step 
 fill=false: the face is NOT filled (honoured since v1.4.0; before, fill:false still
 filled). stroke set: the face OUTLINE is stroked in the same style-run batch --
 fill:false + stroke gives a wireframe; fill:true + stroke gives fill-then-outline.
+SHADE MODE (v3.1.0, cold-baked; see Light): mode 0 plain (default, byte-identical
+hot path) / 1 hemisphere / 2 rim. Hemisphere shades by dot(worldNormal, up) mapped
+[-1,1] -> [0,1] (up defaults to world +Y, normalized at creation); rim adds a
+view-dependent silhouette term rim*(1-|dot(worldNormal,cameraZ)|) to the diffuse
+(rim default 0.6). Both fold into the SINGLE shadeL write (no second lane). The
+material store is NOT LANE_VERSION-covered, so these add no lane/key/wire. Fail
+closed at creation (colon-form throw): mode outside 0..2 (or non-integer/stringly-
+typed), a non-finite up component, or rim outside 0..4. null/omitted mode = plain
+(null is not zero: an unset mode is plain, not mode-0-by-accident).
+DASH (v3.1.0): dash = an array of segment lengths, baked once (defensively copied)
+and applied via ctx.setLineDash once per stroke style-run flush (face outline AND
+DRAW_STROKE polyline paths), 0 alloc/frame. null/omitted = solid. A ctx lacking
+setLineDash fails closed to solid (capability detected once, cold). Fail closed at
+creation: a non-array dash, or a non-finite/negative segment, throws colon-form.
+KNOWN LIMITATION (dash aliasing, documented): two materials with equal
+fill/stroke/lineWidth but DIFFERENT dash share one style run (the run-break
+predicate never compares dash); curDash is set only when a run OPENS, so in the
+back-to-front paint order the FIRST-PAINTED (farthest) node's dash wins for the
+whole run -- NOT "set last in time". Use distinct stroke styles for distinct dashes
+that must coexist.
 
 ## Nodes (Stage methods; h = generational NodeHandle)
 
@@ -332,6 +359,7 @@ by code).
     // shadows: register a dark material, tag casters, set the stage shadow material
     const shadowMat = stage.material(material({ r: 20, g: 20, b: 24 }));
     stage.setShadowMaterial(shadowMat);   // -1 (default) disables -> NO shadow pass
+    stage.setShadowMode(0);               // v3.1.0: 0 planar flatten (default) | 1 blob
     stage.setCastShadow(h, true);         // or addNode(..., { castShadow: true })
 Each non-culled ShadowCaster's faces are flatten-projected onto the world plane y=0
 along stage.light, then appended to the SAME draw list as DRAW_SHADOW polygons.
@@ -348,6 +376,21 @@ shadowFacesDrawn counts shadow faces apart from facesDrawn. Fail closed: a light
 shadow; a culled or invisible caster casts nothing. Flatten-matrix onto ONE plane --
 NOT shadow maps, NOT soft shadows. With NO shadow material set, the draw output is
 byte-identical to 1.6.0 (matOverride[e] === the node material for every fill).
+
+    stage.setShadowMode(mode)        // v3.1.0, STAGE-level + cold. 0 = planar flatten
+                                     // (the D5 default above), 1 = blob. Fail closed:
+                                     // any value but 0 or 1 throws colon-form. Returns
+                                     // the stage. Needs a shadow material set like
+                                     // planar -- none set -> the whole pass is skipped.
+BLOB mode (v3.1.0, setShadowMode(1)): each non-culled ShadowCaster emits ONE unit-
+circle 12-gon per caster, flattened onto y=0 along stage.light and sized to the
+caster's ground footprint (its geometry radius times its max scale component). It
+rides the SAME DRAW_SHADOW path and the SAME D5 keying (layer L-1, or the layer-0
+farthest-extent rule), so shadowFacesDrawn counts 1 per caster in blob vs F (the
+caster's face count) in planar. NO new sentinel, NO new lane -- the 12-gon is a
+module-const unit circle scaled per caster into the existing shadow-clip vertex
+scratch. Fail closed like planar: a blob whose centre is behind near / non-finite is
+skipped, and it is viewport-culled the same way.
 
     stage.pickSet(out)               // pickable, non-culled dense indices -> out;
                                      // returns count (clamped to out.length). Bounds
@@ -450,6 +493,20 @@ The shade is baked into a per-draw shade lane during collect; paint() reads that
 lane -- no per-face normal math. stats.nodesNonUniform counts drawn nodes with a
 non-uniform LOCAL scale (the flag); inherited-only descendants are shaded via the
 inverse-transpose but are not themselves counted.
+
+SHADE MODES (v3.1.0): a material's mode (0 plain / 1 hemisphere / 2 rim) selects a
+SECOND LUT-indexed term on the SAME world-normal shading, folded into the single
+shadeL write -- no second lane, no per-face branch. The plain path (mode 0, the
+default) is UNCHANGED and byte-identical. A mode != 0 node is routed by ONE per-node
+compare (mrec.mode !== 0) to a cold collectShadedNode clone (its own near-cull /
+viewport / backface / key path, differing only in the shade write); clipFace shares
+the same combiner so a near-clipped mode face shades identically to an unclipped one.
+  - Hemisphere (mode 1): shadeL = ((dot(worldNormal, up) + 1) * 0.5) * (K-1). A face
+    whose world normal.y = +1 reads the full-sky step (K-1), normal.y = -1 reads full
+    ground (0). Independent of stage.light. up defaults to world +Y, normalized cold.
+  - Rim (mode 2): diffuse + rim * (1 - |dot(worldNormal, cameraZ)|), so faces turned
+    edge-on to the view (silhouette) brighten. cameraZ is the camera view z-axis; rim
+    defaults to 0.6. The result is clamped to [0,1] before the LUT index, as for plain.
 
 ## Math kernels (out-param, no classes; affine 3x4 row-major)
 

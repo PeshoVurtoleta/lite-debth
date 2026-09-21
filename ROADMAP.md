@@ -1488,12 +1488,20 @@ APPROVED
     NOT approved: it needs a per-face lane and breaks the paint style-run batching.
   - Hemisphere / rim shade modes (already in the D7 ride-along list): a second
     LUT-indexed dot term on the existing world-normal shading, not a new per-face
-    branch. One shade-lane write, cold material bake.
+    branch. One shade-lane write, cold material bake. SHIPPED in v3.1.0
+    (2026-09-21): `material({ mode, up, rim })` -- mode 0 plain / 1 hemisphere /
+    2 rim, combined into the single shadeL write; the plain path (mode 0) is
+    byte-identical, cost is one per-node compare on the shade dispatch.
   - Blob ground shadows: a cheap dark ellipse under a caster, keyed like the D5
     planar shadow. Approved as the pragmatic alternative to soft / multi-light
-    shadows (see REJECTED). Painter-ordered, flat, ~0 hot cost.
+    shadows (see REJECTED). Painter-ordered, flat, ~0 hot cost. SHIPPED in v3.1.0
+    (2026-09-21): `stage.setShadowMode(0 planar | 1 blob)` -- blob emits one 12-gon
+    per caster on the existing DRAW_SHADOW path (shadowFacesDrawn counts 1/caster
+    vs F planar); no new sentinel, no new lane.
   - Dash / line styles inside the existing style-run batch: pre-baked
-    `setLineDash` arrays per style run (already listed for D7).
+    `setLineDash` arrays per style run (already listed for D7). SHIPPED in v3.1.0
+    (2026-09-21): `material({ dash })` baked once, applied per stroke style-run
+    flush, 0 alloc/frame.
   - Telemetry counters for clip events and pick hits, matching the fail-closed
     counter philosophy (`shadowFacesDrawn` is the precedent). Cold increments
     only; no per-frame string build.

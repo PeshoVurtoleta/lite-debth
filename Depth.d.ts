@@ -59,6 +59,10 @@ export interface Geometry {
 }
 
 /** Flat-shaded material with a pre-baked fillStyle ramp (no per-frame string building). */
+/** Shade mode (v3.1.0). 0 = plain flat+diffuse (byte-identical hot path),
+ *  1 = hemisphere (sky/ground by dot(worldNormal, up)), 2 = rim (diffuse + silhouette). */
+export type ShadeMode = 0 | 1 | 2;
+
 export interface Material {
   /** K-step hex string ramp, indexed by shade at paint time. */
   readonly lut: string[];
@@ -66,12 +70,20 @@ export interface Material {
   readonly stroke: string | null;
   readonly lineWidth: number;
   readonly fill: boolean;
+  /** v3.1.0 shade mode: 0 plain, 1 hemisphere, 2 rim. Cold-baked; default 0. */
+  readonly mode: ShadeMode;
+  /** v3.1.0 world up-vector (normalized) for hemisphere shade. Default world +Y. */
+  readonly up: Float64Array;
+  /** v3.1.0 rim weight (mode 2), added to the diffuse at silhouettes. Default 0.6. */
+  readonly rim: number;
+  /** v3.1.0 baked dash pattern (segment lengths) or null for a solid line. */
+  readonly dash: number[] | null;
 }
 
 export interface MaterialOptions {
-  /** Base colour 0–255. Defaults: r=90, g=200, b=120. */
+  /** Base colour 0-255. Defaults: r=90, g=200, b=120. */
   r?: number; g?: number; b?: number;
-  /** Ambient floor 0–1 (shade never drops below this). Default 0.35. */
+  /** Ambient floor 0-1 (shade never drops below this). Default 0.35. */
   ambient?: number;
   /** Ramp resolution. Default 64. Capped at 256: the per-frame shade lane is a
    *  Uint8Array, so `steps > 256` throws at creation (fail closed, never wraps). */
@@ -82,6 +94,15 @@ export interface MaterialOptions {
   lineWidth?: number;
   /** Set false for stroke-only. Default true. */
   fill?: boolean;
+  /** v3.1.0 shade mode: 0 plain (default), 1 hemisphere, 2 rim. An out-of-range
+   *  value throws at creation (fail closed). */
+  mode?: ShadeMode;
+  /** v3.1.0 hemisphere up-vector [x,y,z] (normalized at creation). Default [0,1,0]. */
+  up?: readonly [number, number, number] | ArrayLike<number>;
+  /** v3.1.0 rim weight (mode 2). Default 0.6. */
+  rim?: number;
+  /** v3.1.0 dash pattern (segment lengths) baked once; null/omitted = solid. */
+  dash?: number[] | null;
 }
 
 /** Options for `geometry.heightfield`. */
@@ -245,6 +266,15 @@ export interface Stage {
   resize(w: number, h: number, dpr?: number): void;
 
   /**
+   * v3.1.0 ground-shadow mode (STAGE-level, cold). 0 = planar flatten (the D5
+   * default), 1 = blob (one unit-circle 12-gon per caster, sized to its ground
+   * footprint, on the same DRAW_SHADOW path -- no new sentinel, no new lane). Fail
+   * closed: any value other than 0 or 1 throws (`lite-depth:` colon-form). Returns
+   * the stage for chaining.
+   */
+  setShadowMode(mode: 0 | 1): Stage;
+
+  /**
    * Remove every node in place (advances all generations, so every handle minted
    * before clear() is invalid afterward) and reset the live count to 0. Geometries,
    * materials, camera, frame arenas and capacity are kept. Bumps structureEpoch.
@@ -313,7 +343,7 @@ export const geometry: {
 
 export function material(opts: MaterialOptions): Material;
 /** Build a material directly from a pre-baked hex ramp (e.g. a lite-hueforge scale). */
-export function materialFromRamp(hexRamp: string[], opts?: Pick<MaterialOptions, 'stroke' | 'lineWidth' | 'fill'>): Material;
+export function materialFromRamp(hexRamp: string[], opts?: Pick<MaterialOptions, 'stroke' | 'lineWidth' | 'fill' | 'mode' | 'up' | 'rim' | 'dash'>): Material;
 
 export function createCamera(opts?: CameraOptions): Camera;
 /** Rebuild the camera's world→view affine from its orbit parameters (cold). */
