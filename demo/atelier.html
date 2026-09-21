@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<!--
+  DEPTH // ATELIER -- the flagship integration demo. ONE interactive scene that
+  drives the whole engine: hierarchy (a rotating armature), world-matrix lighting +
+  the v3.1.0 hemisphere/rim shade modes, planar AND blob ground shadows, dashed
+  outlines, layers, near-plane clip, opt-in dirty-rect, screen-space sprite markers,
+  click-to-pick with a pinned selection sprite, a live telemetry HUD, and a stress
+  swarm. The HUD + stress layer are powered by @zakkster/lite-o1 (RingLog frame-time
+  history, MonoDeque rolling min/max, RandomSet churn) -- a DEMO-ONLY import, never a
+  runtime dep of lite-depth. Obeys demo-audit law; demo/ never enters files[].
+-->
+<html lang="en" data-theme="scope">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>lite-depth - atelier - the whole engine in one scene</title>
+    <style>
+        :root {
+            --bg: #06090e;
+            --bg: oklch(0.14 0.015 265);
+            --panel: #0b121a;
+            --panel: oklch(0.19 0.02 265);
+            --line: #18232f;
+            --line: oklch(0.28 0.022 265);
+            --ink: #c2d2dc;
+            --ink: oklch(0.85 0.02 255);
+            --dim: #647884;
+            --dim: oklch(0.60 0.02 255);
+            --acc: #7ce0c0;
+            --acc: oklch(0.85 0.12 168);
+            --hot: #f0a060;
+            --hot: oklch(0.78 0.15 25);
+            --radius: 0.375rem;
+            --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: var(--bg); color: var(--ink); font: 0.8125rem/1.55 var(--mono); min-height: 100dvh; padding: 1rem; }
+        .shell { max-width: 76rem; margin: 0 auto; }
+        header { display: flex; align-items: baseline; gap: 0.75rem; flex-wrap: wrap; padding-bottom: 0.75rem; border-bottom: 1px solid var(--line); }
+        h1 { font-size: 1rem; font-weight: 600; letter-spacing: -0.01em; }
+        h1 b { color: var(--acc); }
+        .tag { color: var(--dim); }
+        .layout { display: grid; grid-template-columns: 1fr; gap: 0.75rem; margin-top: 0.75rem; }
+        @media (min-width: 60rem) { .layout { grid-template-columns: 1fr 16rem; } }
+        .stage-wrap {
+            position: relative; border: 1px solid var(--line); border-radius: var(--radius);
+            overflow: hidden; background: linear-gradient(180deg, oklch(0.20 0.02 265) 0%, oklch(0.15 0.015 265) 100%);
+            aspect-ratio: 16 / 10; touch-action: none; cursor: grab;
+        }
+        .stage-wrap:active { cursor: grabbing; }
+        canvas#stage { display: block; width: 100%; height: 100%; }
+        .side { display: flex; flex-direction: column; gap: 0.5rem; }
+        .card { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 0.6rem 0.7rem; }
+        .card h2 { font-size: 0.6875rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--dim); margin-bottom: 0.4rem; }
+        .kv { display: flex; justify-content: space-between; gap: 0.5rem; }
+        .kv .v { color: var(--ink); font-variant-numeric: tabular-nums; }
+        canvas#spark { display: block; width: 100%; height: 44px; margin-top: 0.4rem; border-radius: 0.25rem; background: oklch(0.16 0.015 265); }
+        .controls { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin-top: 0.75rem; }
+        button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 0.35rem 0.7rem; cursor: pointer; }
+        button[aria-pressed="true"] { border-color: var(--acc); color: var(--acc); }
+        @media (hover: hover) { button:hover { border-color: var(--dim); } }
+        .sep { flex: 1 1 auto; }
+        .badge { color: var(--acc); }
+        .selname { color: var(--acc); }
+        p.note { margin-top: 0.75rem; color: var(--dim); max-width: 64rem; }
+        code { color: var(--acc); }
+    </style>
+</head>
+<body>
+<div class="shell">
+    <header>
+        <h1>depth // <b>atelier</b></h1>
+        <span class="tag">the whole engine in one 0 B/frame scene</span>
+    </header>
+
+    <div class="layout">
+        <div class="stage-wrap" id="stage-wrap">
+            <canvas id="stage"></canvas>
+        </div>
+        <div class="side">
+            <div class="card">
+                <h2>telemetry (lite-o1)</h2>
+                <div class="kv"><span>fps</span><span class="v" id="h-fps">-</span></div>
+                <div class="kv"><span>frame ms</span><span class="v" id="h-ms">-</span></div>
+                <div class="kv"><span>ms min/max (90f)</span><span class="v" id="h-mm">-</span></div>
+                <div class="kv"><span>faces</span><span class="v" id="h-fd">-</span></div>
+                <div class="kv"><span>sprites</span><span class="v" id="h-sd">-</span></div>
+                <div class="kv"><span>shadow faces</span><span class="v" id="h-sf">-</span></div>
+                <div class="kv"><span>nodes</span><span class="v" id="h-nodes">-</span></div>
+                <div class="kv"><span>picks</span><span class="v" id="h-pick">-</span></div>
+                <canvas id="spark" width="240" height="44"></canvas>
+            </div>
+            <div class="card">
+                <h2>selection</h2>
+                <div class="kv"><span>picked</span><span class="v selname" id="h-sel">none</span></div>
+                <div class="kv"><span>dense idx</span><span class="v" id="h-seli">-</span></div>
+            </div>
+            <div class="card">
+                <h2>stress swarm (RandomSet)</h2>
+                <div class="controls" style="margin-top:0">
+                    <button id="btn-swarm">swarm +40</button>
+                    <button id="btn-churn" aria-pressed="false">churn</button>
+                    <button id="btn-clear">clear</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="controls">
+        <button id="btn-auto" aria-pressed="true">auto-orbit</button>
+        <button id="btn-shade">shade: hemisphere</button>
+        <button id="btn-shadow" aria-pressed="true">shadows: on</button>
+        <button id="btn-mode">shadow: planar</button>
+        <span class="sep"></span>
+        <span class="badge" id="badge">frame body: 0 B/frame | 0 major GC</span>
+    </div>
+
+    <p class="note">
+        A rotating <b>armature</b> (hierarchy + world-matrix lighting) on a plinth,
+        ringed by pickable totems, over a shadowed floor with a dashed boundary.
+        <b>Click a totem</b> to select it -- it highlights (<code>setMaterialOverride</code>)
+        and a screen-space <b>selection sprite</b> pins to it (constant size at any
+        zoom). Cycle <b>shade</b> <code>plain -> hemisphere -> rim</code> (v3.1.0),
+        and toggle <b>shadows</b> planar/blob. The swarm
+        buttons spawn/despawn nodes via a lite-o1 <code>RandomSet</code>; the HUD
+        frame-time history is a <code>RingLog</code> and the rolling min/max a
+        <code>MonoDeque</code> -- all pre-allocated, 0 B/frame. Drag to orbit, wheel
+        to zoom. <code>#profile</code> arms the dev forced-reflow gate.
+    </p>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "@zakkster/lite-depth": "../Depth.js",
+    "@zakkster/lite-arena": "https://esm.sh/@zakkster/lite-arena@1.9",
+    "@zakkster/lite-fastbit32": "https://esm.sh/@zakkster/lite-fastbit32@1.2",
+    "@zakkster/lite-aabb": "https://esm.sh/@zakkster/lite-aabb@2",
+    "@zakkster/lite-o1": "https://esm.sh/@zakkster/lite-o1@1.3",
+    "@zakkster/lite-layout-profiler": "https://esm.sh/@zakkster/lite-layout-profiler@1"
+  }
+}
+</script>
+
+<script type="module">
+    import { createStage, geometry, material, updateCamera, version, LANE_VERSION } from '@zakkster/lite-depth';
+    import { RingLog, MonoDeque, RandomSet } from '@zakkster/lite-o1';
+
+    /* ---- cached DOM refs (all at init; none in a handler or loop) ---- */
+    const $wrap = document.getElementById('stage-wrap');
+    const $stage = document.getElementById('stage');
+    const $spark = document.getElementById('spark');
+    const $badge = document.getElementById('badge');
+    const $fps = document.getElementById('h-fps'), $ms = document.getElementById('h-ms'), $mm = document.getElementById('h-mm');
+    const $fd = document.getElementById('h-fd'), $sd = document.getElementById('h-sd'), $sf = document.getElementById('h-sf');
+    const $nodes = document.getElementById('h-nodes'), $pick = document.getElementById('h-pick');
+    const $sel = document.getElementById('h-sel'), $seli = document.getElementById('h-seli');
+    const $bAuto = document.getElementById('btn-auto'), $bShade = document.getElementById('btn-shade');
+    const $bShadow = document.getElementById('btn-shadow'), $bMode = document.getElementById('btn-mode');
+    const $bSwarm = document.getElementById('btn-swarm'), $bChurn = document.getElementById('btn-churn'), $bClear = document.getElementById('btn-clear');
+
+    const hud = ($el, v) => { if ($el._v !== v) { $el._v = v; $el.textContent = v; } };
+    const f2 = (x) => (Math.round(x * 100) / 100).toFixed(2);
+
+    /* ---- capacities ---- */
+    const NP = 8;            // pickable totems
+    const NARM = 6;          // armature arms
+    const MAXSWARM = 240;    // stress pool
+
+    const stage = createStage($stage.getContext('2d'), {
+        width: 1040, height: 650, dpr: 1,
+        maxNodes: 64 + MAXSWARM, maxVerts: 60000, maxDrawFaces: 44000, maxClipVerts: 20000,
+        camera: { radius: 34, theta: 0.7, phi: 0.95, near: 0.4, far: 320, fov: 0.92, targetY: 2.2 }
+    });
+    const cam = stage.camera;
+    stage.light[0] = -0.5; stage.light[1] = -0.78; stage.light[2] = -0.38;
+
+    /* ---- geometry ---- */
+    const boxGeoms = new Map();
+    const boxGeom = (w, h, d) => { const k = w + '|' + h + '|' + d; let g = boxGeoms.get(k); if (g === undefined) { g = stage.geometry(geometry.box(w, h, d)); boxGeoms.set(k, g); } return g; };
+    const gBall = stage.geometry(geometry.sphere(0.55, 12, 8));
+    const gCone = stage.geometry(geometry.cone(0.6, 1.2, 14));
+    const gGround = stage.geometry(geometry.plane(64, 64));
+    const gQuad = boxGeom(1, 1, 1);   // placeholder geom for billboards (unused faces)
+    // dashed boundary ring on the floor
+    const RING = 18, RN = 40; const rpts = new Float32Array((RN + 1) * 3);
+    for (let i = 0; i <= RN; i++) { const a = (i / RN) * 6.2831853; rpts[i * 3] = Math.cos(a) * RING; rpts[i * 3 + 1] = 0.04; rpts[i * 3 + 2] = Math.sin(a) * RING; }
+    const gRing = stage.geometry(geometry.polyline(rpts));
+
+    /* ---- materials (mode variants for the shade toggle on floor + totems) ---- */
+    const mk = (r, g, b, mode, amb, steps) => stage.material(material({ r, g, b, ambient: amb, steps: steps, mode: mode }));
+    const groundMats = [mk(30, 40, 54, 0, 0.5, 22), mk(30, 40, 54, 1, 0.4, 22), mk(30, 40, 54, 2, 0.5, 22)];
+    const totemMats = [mk(150, 158, 172, 0, 0.4, 34), mk(150, 158, 172, 1, 0.32, 34), mk(150, 158, 172, 2, 0.4, 34)];
+    const plinthMat = mk(70, 80, 96, 0, 0.42, 30);
+    const armPal = [mk(235, 120, 90, 0, 0.4, 36), mk(120, 200, 235, 0, 0.4, 36), mk(240, 205, 110, 0, 0.4, 36), mk(180, 140, 235, 0, 0.4, 36)];
+    const swarmMat = mk(120, 210, 170, 0, 0.45, 24);
+    const hiMat = mk(240, 170, 90, 0, 1, 20);                 // picked-totem highlight (flat, bright)
+    const labelMat = stage.material(material({ r: 150, g: 170, b: 190, ambient: 1 }));   // marker pin
+    const selMat = stage.material(material({ r: 245, g: 175, b: 95, ambient: 1 }));      // selection sprite
+    const shadowMat = mk(10, 16, 26, 0, 0.85, 6);
+    const dashMat = stage.material(material({ r: 0, g: 0, b: 0, fill: false, stroke: '#3a5568', lineWidth: 2, dash: [7, 5] }));
+
+    /* ---- dense-index bookkeeping: creation order == dense index while no remove has
+       happened. Static nodes are built FIRST; the swarm is the tail, and swarm removal
+       only ever swaps a swarm node into a swarm slot, so static dense indices are
+       stable and pick() -> record mapping stays valid. ---- */
+    let dcount = 0;
+    const A = (g, m, opts) => { const h = stage.addNode(g, m, opts); dcount++; return h; };
+
+    /* ---- floor + dashed ring ---- */
+    const ground = A(gGround, groundMats[0], { x: 0, y: 0, z: 0, layer: 0 });
+    A(gRing, dashMat, { x: 0, y: 0, z: 0, layer: 1 });   // above the floor (visible), BELOW the totems (layer 2) so its scene-sized box never shadows a totem pick
+
+    /* ---- plinth ---- */
+    const plinth = A(boxGeom(6, 1.4, 6), plinthMat, { x: 0, y: 0.7, z: 0, layer: 1, castShadow: true });
+
+    /* ---- armature: a root (unit) spun each frame; arms parented at exact local
+       offsets (parent scale 1). Two levels deep on some arms. ---- */
+    const armRoot = A(boxGeom(0.8, 0.8, 0.8), armPal[1], { x: 0, y: 3.0, z: 0, layer: 2, castShadow: true });
+    const arms = new Array(NARM);
+    for (let i = 0; i < NARM; i++) {
+        const a = (i / NARM) * 6.2831853;
+        const lx = Math.cos(a) * 3.0, lz = Math.sin(a) * 3.0;
+        const g = (i % 3 === 0) ? gBall : (i % 3 === 1) ? gCone : boxGeom(1.1, 1.1, 1.1);
+        const h = A(g, armPal[i % armPal.length], { x: lx, y: 0.2 + (i % 3) * 0.5, z: lz, parent: armRoot, layer: 2, castShadow: true });
+        arms[i] = h;
+        // a small child on every other arm (2-level hierarchy)
+        if (i % 2 === 0) A(gBall, armPal[(i + 2) % armPal.length], { x: lx * 0.35, y: 0.9, z: lz * 0.35, parent: h, layer: 2, castShadow: true });
+    }
+
+    /* ---- totems: a pickable ring. Static, unparented -> known world pos + dense idx. ---- */
+    const pillarDense0 = dcount;
+    const totem = new Array(NP);
+    const tx = new Float64Array(NP), ty = new Float64Array(NP), tz = new Float64Array(NP);
+    for (let i = 0; i < NP; i++) {
+        const a = (i / NP) * 6.2831853, r = 12;
+        const hgt = 2.4 + (i % 4) * 1.1;
+        tx[i] = Math.cos(a) * r; tz[i] = Math.sin(a) * r; ty[i] = hgt / 2;
+        totem[i] = A(boxGeom(1.8, hgt, 1.8), totemMats[0], { x: tx[i], y: ty[i], z: tz[i], layer: 2, pickable: true, castShadow: true });
+        ty[i] = hgt;   // store the TOP y for the selection sprite
+    }
+
+    /* ---- static marker pins (screen-space sprites) on a few totems ---- */
+    for (let i = 0; i < NP; i += 2) A(gQuad, labelMat, { x: tx[i], y: ty[i] + 1.0, z: tz[i], layer: 3, billboard: true, spriteW: 12, spriteH: 12 });
+
+    /* ---- one selection sprite, repositioned onto the picked totem (hidden until a pick) ---- */
+    const selSprite = A(gQuad, selMat, { x: 0, y: 0, z: 0, layer: 3, billboard: true, spriteW: 26, spriteH: 26 });
+    stage.setVisible(selSprite, false);
+
+    /* ---- shadows ---- */
+    stage.setShadowMaterial(shadowMat);
+    stage.setShadowMode(0);
+    stage.dirtyRect = true;   // populates the per-node screen-box lane that pick() reads
+
+    /* ---- swarm pool + lite-o1 RandomSet + a free-slot stack (all pre-allocated) ---- */
+    const swarmH = new Array(MAXSWARM).fill(0);
+    const active = new RandomSet(MAXSWARM, MAXSWARM, 0x1234567);
+    const freeSlot = new Int32Array(MAXSWARM); let freeTop = 0;
+    for (let i = MAXSWARM - 1; i >= 0; i--) freeSlot[freeTop++] = i;   // all free
+    const gSwarm = boxGeom(0.7, 0.7, 0.7);
+    const spawnOpts = { x: 0, y: 0, z: 0, layer: 1, castShadow: true };   // reused -> spawn stays 0-alloc within capacity
+    function spawnOne() {
+        if (freeTop === 0) return;
+        const slot = freeSlot[--freeTop];
+        const a = Math.random() * 6.2831853, r = 4 + Math.random() * 20;
+        spawnOpts.x = Math.cos(a) * r; spawnOpts.y = 0.4 + Math.random() * 6; spawnOpts.z = Math.sin(a) * r;
+        const h = stage.addNode(gSwarm, swarmMat, spawnOpts);
+        swarmH[slot] = h; active.add(slot);
+    }
+    function despawnRandom() {
+        const slot = active.removeRandom();
+        if (slot === undefined) return;
+        stage.remove(swarmH[slot]); swarmH[slot] = 0; freeSlot[freeTop++] = slot;
+    }
+    function swarmAdd(n) { for (let i = 0; i < n; i++) spawnOne(); }
+    function swarmClear() { while (active.size > 0) despawnRandom(); }
+
+    /* ---- lite-o1 telemetry: RingLog history + MonoDeque rolling min/max ---- */
+    const ftLog = new RingLog(128);
+    const ftMin = new MonoDeque(128, 'min'), ftMax = new MonoDeque(128, 'max');
+    const WIN = 90;
+    const $sctx = $spark.getContext('2d');
+    const SPW = $spark.width, SPH = $spark.height;
+
+    /* ---- shade / shadow / dirty toggles (cold) ---- */
+    let auto = true;
+    let shadeMode = 1;                 // hemisphere to start
+    let shadowsOn = true, blob = 0, sel = -1, churn = false;
+    let picks = 0;
+    const shadeName = ['plain', 'hemisphere', 'rim'];
+    const totemOv = () => (shadeMode === 0 ? -1 : totemMats[shadeMode]);
+    function applyShade() {
+        stage.setMaterialOverride(ground, shadeMode === 0 ? -1 : groundMats[shadeMode]);
+        const tv = totemOv();
+        for (let i = 0; i < NP; i++) if (i !== sel) stage.setMaterialOverride(totem[i], tv);
+        $bShade.textContent = 'shade: ' + shadeName[shadeMode];
+    }
+    applyShade();
+
+    $bAuto.addEventListener('click', () => { auto = !auto; $bAuto.setAttribute('aria-pressed', auto); });
+    $bShade.addEventListener('click', () => { shadeMode = (shadeMode + 1) % 3; applyShade(); });
+    $bShadow.addEventListener('click', () => { shadowsOn = !shadowsOn; stage.setShadowMaterial(shadowsOn ? shadowMat : -1); $bShadow.setAttribute('aria-pressed', shadowsOn); $bShadow.textContent = 'shadows: ' + (shadowsOn ? 'on' : 'off'); });
+    $bMode.addEventListener('click', () => { blob = blob ? 0 : 1; stage.setShadowMode(blob); $bMode.textContent = 'shadow: ' + (blob ? 'blob' : 'planar'); });
+    $bSwarm.addEventListener('click', () => swarmAdd(40));
+    $bClear.addEventListener('click', () => { swarmClear(); });
+    $bChurn.addEventListener('click', () => { churn = !churn; $bChurn.setAttribute('aria-pressed', churn); });
+
+    /* ---- selection ---- */
+    function selectTotem(i) {
+        if (sel === i) return;
+        if (sel >= 0) stage.setMaterialOverride(totem[sel], totemOv());
+        sel = i;
+        stage.setMaterialOverride(totem[i], hiMat);
+        stage.setPosition(selSprite, tx[i], ty[i] + 1.4, tz[i]);
+        stage.setVisible(selSprite, true);
+        hud($sel, 'totem #' + i); hud($seli, '' + (pillarDense0 + i));
+    }
+    function deselect() {
+        if (sel >= 0) stage.setMaterialOverride(totem[sel], totemOv());
+        sel = -1; stage.setVisible(selSprite, false);
+        hud($sel, 'none'); hud($seli, '-');
+    }
+
+    /* ---- pointer: orbit (movementX/Y), wheel zoom, click pick ---- */
+    const pickOut = new Int32Array(1);
+    let downX = 0, downY = 0, moved = false, dragging = false;
+    $wrap.addEventListener('pointerdown', (e) => { dragging = true; moved = false; downX = e.clientX; downY = e.clientY; $wrap.setPointerCapture(e.pointerId); });
+    $wrap.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        if (!moved && (Math.abs(e.clientX - downX) > 3 || Math.abs(e.clientY - downY) > 3)) moved = true;
+        cam.theta -= e.movementX * 0.006;
+        cam.phi = Math.max(0.22, Math.min(1.4, cam.phi - e.movementY * 0.005));
+        updateCamera(cam);
+    });
+    $wrap.addEventListener('pointerup', (e) => { dragging = false; try { $wrap.releasePointerCapture(e.pointerId); } catch (_) { } });
+    // pick on `click` (accessible activation; fires for every real click regardless of
+    // whether pointer events were used for the drag). `moved` filters out drag-orbits.
+    $wrap.addEventListener('click', (e) => {
+        if (moved) return;
+        if (stage.pick(e.offsetX, e.offsetY, pickOut) === 1) {
+            const d = pickOut[0], i = d - pillarDense0;
+            if (i >= 0 && i < NP) { picks++; hud($pick, '' + picks); selectTotem(i); return; }
+        }
+        deselect();
+    });
+    $wrap.addEventListener('wheel', (e) => { e.preventDefault(); cam.radius = Math.max(14, Math.min(120, cam.radius + Math.sign(e.deltaY) * 3)); updateCamera(cam); }, { passive: false });
+
+    /* ---- sizing ---- */
+    let cssW = 1, cssH = 1, fitDirty = true;
+    const ro = new ResizeObserver((entries) => { const cr = entries[0].contentRect; cssW = Math.max(1, Math.round(cr.width)); cssH = Math.max(1, Math.round(cr.height)); fitDirty = true; });
+    ro.observe($wrap);
+    function fit() {
+        if (!fitDirty) return; fitDirty = false;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cw = (cssW * dpr) | 0, ch = (cssH * dpr) | 0;
+        if ($stage.width !== cw || $stage.height !== ch) { $stage.width = cw; $stage.height = ch; stage.resize(cssW, cssH, dpr); }
+    }
+
+    /* ---- sparkline: RingLog history -> bars (0-alloc; ctx ops only, no layout read) ---- */
+    function drawSpark() {
+        const n = ftLog.size; if (n === 0) return;
+        $sctx.clearRect(0, 0, SPW, SPH);
+        const bw = SPW / 128;
+        $sctx.fillStyle = '#2b6b58';
+        for (let i = 0; i < n; i++) {
+            const v = ftLog.get(i);            // ms
+            const hgt = Math.min(SPH, (v / 33.3) * SPH);   // 33ms full-height
+            $sctx.fillRect(i * bw, SPH - hgt, bw + 0.5, hgt);
+        }
+    }
+
+    /* ---- frame loop: 0 B/frame ---- */
+    let last = performance.now(), frame = 0, fps = 60, spin = 0;
+    function loop(now) {
+        let dt = now - last; last = now;
+        if (dt > 100) dt = 16;         // clamp load / tab-away stalls (no giant jump or telemetry spike)
+        frame++; spin += dt * 0.0004;
+        fit();
+        if (auto) { cam.theta += dt * 0.00016; updateCamera(cam); }
+        // armature animation (hierarchy in motion)
+        stage.setEuler(armRoot, 0, spin, 0);
+        for (let i = 0; i < NARM; i++) stage.setEuler(arms[i], spin * 1.6, spin * 2.0, 0);
+        if (churn) { despawnRandom(); spawnOne(); }
+        const s = stage.frame(dt);
+        // lite-o1 telemetry (every frame -- O(1), 0-alloc)
+        ftLog.push(dt);
+        const seqm = ftMin.push(dt); ftMin.evictOlderThan(seqm - WIN);
+        const seqx = ftMax.push(dt); ftMax.evictOlderThan(seqx - WIN);
+        if ((frame & 7) === 0) {
+            fps += (1000 / dt - fps) * 0.15;
+            hud($fps, Math.round(fps));
+            hud($ms, f2(dt));
+            hud($mm, f2(ftMin.value() || 0) + ' / ' + f2(ftMax.value() || 0));
+            hud($fd, '' + s.facesDrawn);
+            hud($sd, '' + s.spritesDrawn);
+            hud($sf, '' + s.shadowFacesDrawn);
+            hud($nodes, '' + s.nodesTotal);
+            drawSpark();
+        }
+        requestAnimationFrame(loop);
+    }
+
+    document.title = 'lite-depth v' + version + ' (LANE_VERSION ' + LANE_VERSION + ') - atelier';
+    hud($pick, '0');
+    requestAnimationFrame(loop);
+
+    if (location.hash === '#profile') {
+        import('@zakkster/lite-layout-profiler').then((m) => { window.__layout = m.createLayoutProfiler({ warnToConsole: true }); }).catch(() => {});
+        window.addEventListener('unload', () => { if (window.__layout) window.__layout.destroy(); });
+    }
+</script>
+</body>
+</html>
